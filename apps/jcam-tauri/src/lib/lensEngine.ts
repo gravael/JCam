@@ -64,27 +64,30 @@ export const BUILTIN_LENSES: BuiltinLens[] = [
     id: "puppy",
     name: "Puppy",
     fileName: null,
-    script: `// Classic Snapchat Puppy Lens — open your mouth for the wagging tongue!
-const sway = Math.sin(time * 3.5) * 0.04;
-
+    script: `// Classic Puppy Lens — ears crown the head, nose centers on apex, tongue emerges on jawOpen
 lens.part("dog_ears", face.forehead, {
   width: face.width * 1.48,
-  offsetY: -face.height * 0.06,
-  rotate: face.roll + sway,
-});
-
-lens.part("dog_nose", face.noseTip, {
-  width: face.width * 0.38,
+  offsetY: -face.height * 0.24,
   rotate: face.roll,
 });
 
-if (face.blend.jawOpen > 0.22) {
-  const stretch = Math.min(1.25, 0.75 + face.blend.jawOpen * 1.1);
-  lens.part("dog_tongue", face.mouthBottom, {
-    width: face.width * 0.36,
-    height: face.width * 0.44 * stretch,
-    offsetY: face.height * 0.02,
-    rotate: face.roll + Math.sin(time * 14) * 0.08,
+lens.part("dog_nose", face.noseTip, {
+  width: face.width * 0.36,
+  offsetY: face.height * 0.012,
+  rotate: face.roll,
+});
+
+if (face.blend.jawOpen > 0.20) {
+  const openAmt = Math.min(1.0, (face.blend.jawOpen - 0.20) / 0.45);
+  const mouthW = Math.hypot(
+    face.mouthRight.x - face.mouthLeft.x,
+    face.mouthRight.y - face.mouthLeft.y,
+  );
+  lens.part("dog_tongue", face.mouthCenter, {
+    width: Math.max(mouthW * 0.78, face.width * 0.28),
+    height: face.height * (0.16 + openAmt * 0.24),
+    offsetY: -face.height * 0.015,
+    rotate: face.roll + Math.sin(time * 9) * 0.045 * openAmt,
   });
 }`,
   },
@@ -261,37 +264,38 @@ function drawBuiltinPart(
       for (const side of [-1, 1]) {
         ctx.save();
         ctx.scale(side, 1);
-        ctx.translate(w * 0.34, -w * 0.04);
-        ctx.rotate(0.28);
+        ctx.translate(w * 0.37, 0);
+        ctx.rotate(0.36);
 
-        // Outer floppy caramel ear
-        const earGrad = ctx.createLinearGradient(0, -w * 0.12, w * 0.12, w * 0.34);
-        earGrad.addColorStop(0, "#c88642");
-        earGrad.addColorStop(0.65, "#9c5e25");
-        earGrad.addColorStop(1, "#6f3f15");
+        // Outer floppy caramel ear rising above crown and curving cleanly outside the temple
+        const earGrad = ctx.createLinearGradient(0, -w * 0.14, w * 0.14, w * 0.22);
+        earGrad.addColorStop(0, "#cf8c46");
+        earGrad.addColorStop(0.6, "#9e5f25");
+        earGrad.addColorStop(1, "#6b3b13");
         ctx.fillStyle = earGrad;
         ctx.beginPath();
-        ctx.moveTo(-w * 0.06, -w * 0.08);
-        ctx.bezierCurveTo(w * 0.14, -w * 0.14, w * 0.24, w * 0.12, w * 0.14, w * 0.34);
-        ctx.bezierCurveTo(w * 0.06, w * 0.42, -w * 0.08, w * 0.34, -w * 0.08, w * 0.14);
+        ctx.moveTo(-w * 0.09, 0);
+        ctx.bezierCurveTo(-w * 0.02, -w * 0.18, w * 0.18, -w * 0.14, w * 0.18, w * 0.08);
+        ctx.bezierCurveTo(w * 0.18, w * 0.24, w * 0.04, w * 0.27, -w * 0.03, w * 0.16);
+        ctx.bezierCurveTo(-w * 0.07, w * 0.10, -w * 0.11, w * 0.05, -w * 0.09, 0);
         ctx.closePath();
         ctx.fill();
 
         // Dark plush inner ear
         ctx.fillStyle = "#4d2a0f";
         ctx.beginPath();
-        ctx.moveTo(-w * 0.02, -w * 0.01);
-        ctx.bezierCurveTo(w * 0.09, -w * 0.03, w * 0.14, w * 0.12, w * 0.08, w * 0.26);
-        ctx.bezierCurveTo(w * 0.03, w * 0.30, -w * 0.04, w * 0.24, -w * 0.03, w * 0.11);
+        ctx.moveTo(-w * 0.03, w * 0.01);
+        ctx.bezierCurveTo(w * 0.02, -w * 0.09, w * 0.12, -w * 0.06, w * 0.11, w * 0.07);
+        ctx.bezierCurveTo(w * 0.11, w * 0.17, w * 0.03, w * 0.19, -w * 0.01, w * 0.11);
         ctx.closePath();
         ctx.fill();
 
-        // Subtle warm highlight along top ridge
-        ctx.strokeStyle = "rgba(255, 224, 180, 0.35)";
+        // Soft fur highlight along top fold
+        ctx.strokeStyle = "rgba(255, 228, 190, 0.36)";
         ctx.lineWidth = Math.max(1.5, w * 0.012);
         ctx.beginPath();
-        ctx.moveTo(-w * 0.04, -w * 0.06);
-        ctx.quadraticCurveTo(w * 0.1, -w * 0.08, w * 0.15, w * 0.08);
+        ctx.moveTo(-w * 0.05, -w * 0.04);
+        ctx.quadraticCurveTo(w * 0.06, -w * 0.13, w * 0.15, -w * 0.02);
         ctx.stroke();
         ctx.restore();
       }
@@ -339,31 +343,34 @@ function drawBuiltinPart(
     }
 
     case "dog_tongue": {
+      // Tapered rounded root emerges from inside the mouth with soft inner-mouth shadow at top.
       const grad = ctx.createLinearGradient(0, 0, 0, h);
-      grad.addColorStop(0, "#e55d7b");
-      grad.addColorStop(0.55, "#f47e98");
-      grad.addColorStop(1, "#ff9db3");
+      grad.addColorStop(0, "#a83350");
+      grad.addColorStop(0.22, "#e35a79");
+      grad.addColorStop(0.65, "#f57d99");
+      grad.addColorStop(1, "#ff9fb5");
       ctx.fillStyle = grad;
       ctx.beginPath();
-      ctx.moveTo(-w * 0.46, 0);
-      ctx.bezierCurveTo(-w * 0.52, h * 0.65, -w * 0.34, h, 0, h);
-      ctx.bezierCurveTo(w * 0.34, h, w * 0.52, h * 0.65, w * 0.46, 0);
+      ctx.moveTo(-w * 0.34, h * 0.04);
+      ctx.quadraticCurveTo(0, -h * 0.06, w * 0.34, h * 0.04);
+      ctx.bezierCurveTo(w * 0.50, h * 0.45, w * 0.44, h, 0, h);
+      ctx.bezierCurveTo(-w * 0.44, h, -w * 0.50, h * 0.45, -w * 0.34, h * 0.04);
       ctx.closePath();
       ctx.fill();
 
       // Center tongue crease
-      ctx.strokeStyle = "rgba(175, 42, 74, 0.45)";
-      ctx.lineWidth = Math.max(2, w * 0.045);
+      ctx.strokeStyle = "rgba(155, 32, 64, 0.42)";
+      ctx.lineWidth = Math.max(2, w * 0.042);
       ctx.lineCap = "round";
       ctx.beginPath();
-      ctx.moveTo(0, h * 0.08);
-      ctx.lineTo(0, h * 0.74);
+      ctx.moveTo(0, h * 0.06);
+      ctx.lineTo(0, h * 0.72);
       ctx.stroke();
 
       // Subtle glossy highlight
       ctx.fillStyle = "rgba(255, 255, 255, 0.28)";
       ctx.beginPath();
-      ctx.ellipse(-w * 0.16, h * 0.55, w * 0.08, h * 0.18, 0.15, 0, Math.PI * 2);
+      ctx.ellipse(-w * 0.16, h * 0.58, w * 0.08, h * 0.17, 0.15, 0, Math.PI * 2);
       ctx.fill();
       break;
     }

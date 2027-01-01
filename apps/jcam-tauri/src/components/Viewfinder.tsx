@@ -9,6 +9,7 @@ import {
   type CompiledLensFn,
 } from "../lib/lensEngine";
 import {
+  cropDimensions,
   type AspectRatioLabel,
   type ColorParams,
   type GuideOverlay,
@@ -74,6 +75,7 @@ export const Viewfinder = forwardRef<ViewfinderHandle, ViewfinderProps>(function
   const arCanvasRef = useRef<HTMLCanvasElement>(null);
   const rendererRef = useRef<WebGLCameraRenderer | null>(null);
   const trackerRef = useRef<FaceTracker | null>(null);
+  const detectCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const stickersRef = useRef<StickerCache>(new StickerCache());
   const compiledLensRef = useRef<CompiledLensFn | null>(null);
   const startTimeRef = useRef<number>(performance.now());
@@ -202,6 +204,11 @@ export const Viewfinder = forwardRef<ViewfinderHandle, ViewfinderProps>(function
     };
   }, [lensScript]);
 
+  // Reset smoothing when aspect ratio or mirror flips so anchors don't smear across jumps.
+  useEffect(() => {
+    trackerRef.current?.resetSmoothing();
+  }, [aspectRatio, mirror]);
+
   // Re-render current GPU texture immediately when sliders, ratio, mirror, or overlay change.
   useEffect(() => {
     const dims = rendererRef.current?.rerender({
@@ -252,10 +259,14 @@ export const Viewfinder = forwardRef<ViewfinderHandle, ViewfinderProps>(function
     let pendingJpeg: Uint8Array<ArrayBuffer> | null = null;
     let decoding = false;
 
-    const runFaceLensPass = (outW: number, outH: number, now: number) => {
+    const runFaceLensPass = (
+      bitmap: ImageBitmap,
+      outW: number,
+      outH: number,
+      now: number,
+    ) => {
       const arCanvas = arCanvasRef.current;
-      const glCanvas = canvasRef.current;
-      if (!arCanvas || !glCanvas) return;
+      if (!arCanvas) return;
 
       if (arCanvas.width !== outW || arCanvas.height !== outH) {
         arCanvas.width = outW;
@@ -270,7 +281,34 @@ export const Viewfinder = forwardRef<ViewfinderHandle, ViewfinderProps>(function
       const tracker = trackerRef.current;
       if (!fn || !tracker || !tracker.isReady()) return;
 
-      const faces = tracker.detect(glCanvas, now);
+      // Downscale cropped/mirrored frame onto a small 320px 2D canvas to avoid 1080p GPU->CPU readback.
+      const maxDetectSide = 320;
+      const scale = Math.min(1, maxDetectSide / Math.max(outW, outH));
+      const detW = Math.max(64, Math.round(outW * scale));
+      const detH = Math.max(64, Math.round(outH * scale));
+      if (!detectCanvasRef.current) {
+        detectCanvasRef.current = document.createElement("canvas");
+      }
+      const detCanvas = detectCanvasRef.current;
+      if (detCanvas.width !== detW || detCanvas.height !== detH) {
+        detCanvas.width = detW;
+        detCanvas.height = detH;
+      }
+      const detCtx = detCanvas.getContext("2d");
+      if (!detCtx) return;
+
+      const [cropW, cropH] = cropDimensions(bitmap.width, bitmap.height, paramsRef.current.ratio);
+      const sx = Math.floor((bitmap.width - cropW) * 0.5);
+      const sy = Math.floor((bitmap.height - cropH) * 0.5);
+      detCtx.save();
+      if (paramsRef.current.mirror) {
+        detCtx.translate(detW, 0);
+        detCtx.scale(-1, 1);
+      }
+      detCtx.drawImage(bitmap, sx, sy, cropW, cropH, 0, 0, detW, detH);
+      detCtx.restore();
+
+      const faces = tracker.detect(detCanvas, outW, outH, now);
       if (faces.length === 0) return;
 
       const lensApi = createLensApi(ctx, paramsRef.current.baseUrl, stickersRef.current);
@@ -303,11 +341,11 @@ export const Viewfinder = forwardRef<ViewfinderHandle, ViewfinderProps>(function
             ...paramsRef.current,
             seed: seedRef.current,
           });
-          bitmap.close();
 
           if (dims) {
             const now = performance.now();
-            runFaceLensPass(dims[0], dims[1], now);
+            runFaceLensPass(bitmap, dims[0], dims[1], now);
+            bitmap.close();
 
             frameCount += 1;
             const wasEmpty = lastDims === null;
@@ -326,6 +364,8 @@ export const Viewfinder = forwardRef<ViewfinderHandle, ViewfinderProps>(function
               frameCount = 0;
               windowStart = now;
             }
+          } else {
+            bitmap.close();
           }
         }
       } catch {
