@@ -1,25 +1,55 @@
-import * as Tabs from "@radix-ui/react-tabs";
+import { javascript } from "@codemirror/lang-javascript";
+import { oneDark } from "@codemirror/theme-one-dark";
 import {
   ApertureIcon,
   ArrowCounterClockwiseIcon,
   ArrowsClockwiseIcon,
+  CodeIcon,
   FolderOpenIcon,
+  SmileyIcon,
   StackIcon,
   TrashIcon,
   XIcon,
 } from "@phosphor-icons/react";
+import * as Tabs from "@radix-ui/react-tabs";
+import CodeMirror from "@uiw/react-codemirror";
 import { AnimatePresence, motion } from "motion/react";
 import { useState } from "react";
+import { BUILTIN_LENSES } from "../lib/lensEngine";
 import type {
   ColorParams,
   ColorPresetDto,
+  LensPresetDto,
   OverlayAssetDto,
   OverlayState,
 } from "../lib/types";
 import { PrecisionSlider } from "./PrecisionSlider";
 import { Tip } from "./Tip";
 
-type StudioTab = "filter" | "overlay";
+type StudioTab = "filter" | "overlay" | "lens";
+
+const LENS_SNIPPETS: Array<{ label: string; code: string }> = [
+  {
+    label: "+ Ears",
+    code: `\nlens.part("dog_ears", face.forehead, { width: face.width * 1.45, rotate: face.roll });`,
+  },
+  {
+    label: "+ Nose",
+    code: `\nlens.part("dog_nose", face.noseTip, { width: face.width * 0.38, rotate: face.roll });`,
+  },
+  {
+    label: "+ Tongue",
+    code: `\nif (face.blend.jawOpen > 0.22) {\n  lens.part("dog_tongue", face.mouthBottom, { width: face.width * 0.36, height: face.width * 0.48, rotate: face.roll });\n}`,
+  },
+  {
+    label: "+ PNG",
+    code: `\nlens.sticker("my_sticker.png", face.forehead, { width: face.width * 1.1, rotate: face.roll });`,
+  },
+  {
+    label: "+ Text",
+    code: `\nlens.text("WOOF", face.forehead, { size: face.width * 0.2, offsetY: -face.height * 0.25, rotate: face.roll });`,
+  },
+];
 
 interface StudioDrawerProps {
   colorPresets: ColorPresetDto[];
@@ -28,6 +58,11 @@ interface StudioDrawerProps {
   colorParams: ColorParams;
   overlayState: OverlayState;
   overlayAssets: OverlayAssetDto[];
+  lensPresets: LensPresetDto[];
+  activeLensName: string;
+  activeLensFile: string | null;
+  lensScript: string;
+  lensError: string | null;
   onClose: () => void;
   onSelectColorPreset: (preset: ColorPresetDto) => void;
   onChangeColorParams: (params: ColorParams) => void;
@@ -39,9 +74,13 @@ interface StudioDrawerProps {
   onSaveOverlayPreset: (name: string) => void;
   onRescanOverlays: () => void;
   onOpenOverlaysFolder: () => void;
+  onSelectLens: (name: string, script: string, fileName: string | null) => void;
+  onChangeLensScript: (script: string) => void;
+  onSaveLensPreset: (name: string, script: string) => void;
+  onDeleteLensPreset: (fileName: string) => void;
+  onOpenLensesFolder: () => void;
 }
 
-/** Computes a subtle 2-stop optical tone swatch from a preset's actual grade parameters. */
 function presetSwatchGradient(p: ColorParams): string {
   const mono = p.saturation <= -0.9;
   if (mono) {
@@ -67,6 +106,11 @@ export function StudioDrawer({
   colorParams,
   overlayState,
   overlayAssets,
+  lensPresets,
+  activeLensName,
+  activeLensFile,
+  lensScript,
+  lensError,
   onClose,
   onSelectColorPreset,
   onChangeColorParams,
@@ -78,20 +122,33 @@ export function StudioDrawer({
   onSaveOverlayPreset,
   onRescanOverlays,
   onOpenOverlaysFolder,
+  onSelectLens,
+  onChangeLensScript,
+  onSaveLensPreset,
+  onDeleteLensPreset,
+  onOpenLensesFolder,
 }: StudioDrawerProps) {
-  const [tab, setTab] = useState<StudioTab>("filter");
+  const [tab, setTab] = useState<StudioTab>("lens");
+  const [scriptOpen, setScriptOpen] = useState(false);
   const [filterDraft, setFilterDraft] = useState("");
   const [overlayDraft, setOverlayDraft] = useState("");
+  const [lensDraft, setLensDraft] = useState("");
   const [rescanSpin, setRescanSpin] = useState(0);
 
   const patchColor = <K extends keyof ColorParams>(key: K, val: number) => {
     onChangeColorParams({ ...colorParams, [key]: val });
   };
 
+  const drawerWidth = tab === "lens" && scriptOpen ? 440 : 300;
+  const allLenses = [
+    ...BUILTIN_LENSES.map((b) => ({ name: b.name, script: b.script, fileName: b.fileName })),
+    ...lensPresets.map((c) => ({ name: c.name, script: c.script, fileName: c.fileName })),
+  ];
+
   return (
     <motion.aside
       initial={{ width: 0, opacity: 0 }}
-      animate={{ width: 300, opacity: 1 }}
+      animate={{ width: drawerWidth, opacity: 1 }}
       exit={{ width: 0, opacity: 0 }}
       transition={{ duration: 0.24, ease: [0.2, 0, 0, 1] }}
       className="shrink-0 bg-[#0f1115] border-l border-[#1c1f27] overflow-hidden flex flex-col min-h-0"
@@ -99,11 +156,27 @@ export function StudioDrawer({
       <Tabs.Root
         value={tab}
         onValueChange={(v) => setTab(v as StudioTab)}
-        className="w-[300px] h-full flex flex-col min-h-0"
+        className="w-full h-full flex flex-col min-h-0"
       >
-        {/* Header: Radix icon tabs (Filter | Overlay) + Close */}
+        {/* Header: 3 optical icon tabs (Face Lens | Filter | Overlay) + Close */}
         <div className="h-11 px-3.5 border-b border-[#1c1f27] flex items-center justify-between shrink-0">
           <Tabs.List className="flex items-center gap-1" aria-label="Studio mode">
+            <Tip label="Face Lenses & Script" side="bottom">
+              <Tabs.Trigger
+                value="lens"
+                className="relative w-10 h-8 rounded-lg flex items-center justify-center text-[#7d8494] hover:text-[#eceef2] hover:bg-[#191d25] data-[state=active]:text-[#f5a623] transition-colors outline-none cursor-pointer"
+              >
+                <SmileyIcon size={18} weight={tab === "lens" ? "duotone" : "regular"} />
+                {tab === "lens" && (
+                  <motion.span
+                    layoutId="jcamStudioTab"
+                    transition={{ type: "spring", stiffness: 520, damping: 36 }}
+                    className="absolute bottom-0.5 left-1/2 -translate-x-1/2 w-5 h-[1.8px] rounded-full bg-[#f5a623]"
+                  />
+                )}
+              </Tabs.Trigger>
+            </Tip>
+
             <Tip label="Color Filters" side="bottom">
               <Tabs.Trigger
                 value="filter"
@@ -120,7 +193,7 @@ export function StudioDrawer({
               </Tabs.Trigger>
             </Tip>
 
-            <Tip label="Overlays & Frames" side="bottom">
+            <Tip label="Frames & Overlays" side="bottom">
               <Tabs.Trigger
                 value="overlay"
                 className="relative w-10 h-8 rounded-lg flex items-center justify-center text-[#7d8494] hover:text-[#eceef2] hover:bg-[#191d25] data-[state=active]:text-[#f5a623] transition-colors outline-none cursor-pointer"
@@ -137,7 +210,7 @@ export function StudioDrawer({
             </Tip>
           </Tabs.List>
 
-          <Tip label="Close studio" shortcut="Esc" side="bottom">
+          <Tip label="Close" shortcut="Esc" side="bottom">
             <button
               type="button"
               onClick={onClose}
@@ -148,10 +221,163 @@ export function StudioDrawer({
           </Tip>
         </div>
 
-        {/* Animated tab body */}
+        {/* Body */}
         <div className="flex-1 overflow-y-auto studio-scroll p-4">
           <AnimatePresence mode="wait" initial={false}>
-            {tab === "filter" ? (
+            {tab === "lens" ? (
+              <motion.div
+                key="lens-pane"
+                initial={{ opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.16, ease: [0.2, 0, 0, 1] }}
+                className="space-y-4"
+              >
+                <section className="space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-telemetry text-[10px] tracking-[0.1em] text-[#555c6b]">
+                      FACE LENSES
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <Tip label="Open lenses folder" side="top">
+                        <button
+                          type="button"
+                          onClick={onOpenLensesFolder}
+                          className="w-6 h-6 rounded flex items-center justify-center text-[#7d8494] hover:text-[#eceef2] hover:bg-[#191d25] transition-colors cursor-pointer"
+                        >
+                          <FolderOpenIcon size={14} />
+                        </button>
+                      </Tip>
+                      <Tip label={scriptOpen ? "Hide script editor" : "Open script editor"} side="top">
+                        <button
+                          type="button"
+                          onClick={() => setScriptOpen((o) => !o)}
+                          className={`h-6 px-2 rounded flex items-center gap-1 text-[11px] transition-colors cursor-pointer ${
+                            scriptOpen
+                              ? "bg-[#f5a623]/15 text-[#f5a623]"
+                              : "text-[#7d8494] hover:text-[#eceef2] hover:bg-[#191d25]"
+                          }`}
+                        >
+                          <CodeIcon size={13} />
+                          <span>Script</span>
+                        </button>
+                      </Tip>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {allLenses.map((lens) => {
+                      const selected = lens.name === activeLensName;
+                      return (
+                        <motion.button
+                          key={`${lens.name}-${lens.fileName ?? "builtin"}`}
+                          type="button"
+                          whileTap={{ scale: 0.97 }}
+                          onClick={() => onSelectLens(lens.name, lens.script, lens.fileName)}
+                          className={`relative h-9 px-3 rounded-lg text-left text-[11.5px] font-medium truncate transition-colors cursor-pointer ${
+                            selected
+                              ? "bg-[#191d25] text-[#eceef2]"
+                              : "bg-[#14171d] text-[#9aa0ac] hover:bg-[#191d25] hover:text-[#eceef2]"
+                          }`}
+                        >
+                          {selected && (
+                            <motion.span
+                              layoutId="jcamActiveLens"
+                              transition={{ type: "spring", stiffness: 520, damping: 36 }}
+                              className="pointer-events-none absolute inset-0 rounded-lg border border-[#f5a623]/75"
+                            />
+                          )}
+                          {lens.name}
+                        </motion.button>
+                      );
+                    })}
+                  </div>
+                </section>
+
+                <AnimatePresence initial={false}>
+                  {scriptOpen && (
+                    <motion.section
+                      initial={{ opacity: 0, y: 6 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0 }}
+                      transition={{ duration: 0.16 }}
+                      className="space-y-2.5"
+                    >
+                      <div className="flex flex-wrap gap-1">
+                        {LENS_SNIPPETS.map((s) => (
+                          <button
+                            key={s.label}
+                            type="button"
+                            onClick={() => onChangeLensScript(`${lensScript}${s.code}`)}
+                            className="px-2 py-1 rounded-md bg-[#161920] hover:bg-[#1f2430] border border-[#242934] font-telemetry text-[10.5px] text-[#a7adb9] hover:text-[#f5a623] transition-colors cursor-pointer"
+                          >
+                            {s.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div className="rounded-xl overflow-hidden border border-[#222732] bg-[#0b0d11]">
+                        <CodeMirror
+                          value={lensScript}
+                          height="240px"
+                          theme={oneDark}
+                          extensions={[javascript()]}
+                          basicSetup={{
+                            lineNumbers: true,
+                            foldGutter: false,
+                            highlightActiveLineGutter: false,
+                          }}
+                          onChange={(val) => onChangeLensScript(val)}
+                        />
+                      </div>
+
+                      {lensError && (
+                        <div className="px-2.5 py-1.5 rounded-lg bg-[#381111]/80 border border-[#e53935]/60 font-telemetry text-[10.5px] text-[#ff9b99] break-words">
+                          {lensError}
+                        </div>
+                      )}
+
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const trimmed = lensDraft.trim();
+                          if (!trimmed || !lensScript.trim()) return;
+                          onSaveLensPreset(trimmed, lensScript);
+                          setLensDraft("");
+                        }}
+                        className="flex gap-1.5"
+                      >
+                        <input
+                          type="text"
+                          value={lensDraft}
+                          onChange={(e) => setLensDraft(e.target.value)}
+                          placeholder="Lens name"
+                          className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-[#13161c] border border-[#222732] focus:border-[#f5a623]/75 outline-none text-[12px] text-[#eceef2] placeholder:text-[#4d5361]"
+                        />
+                        <motion.button
+                          type="submit"
+                          whileTap={{ scale: 0.95 }}
+                          className="h-8 px-3 rounded-lg bg-[#f5a623]/15 hover:bg-[#f5a623]/25 border border-[#f5a623]/70 text-[11.5px] font-medium text-[#f5a623] transition-colors cursor-pointer"
+                        >
+                          Save
+                        </motion.button>
+                      </form>
+
+                      {activeLensFile && (
+                        <button
+                          type="button"
+                          onClick={() => onDeleteLensPreset(activeLensFile)}
+                          className="flex items-center gap-1.5 text-[11px] text-[#7d8494] hover:text-[#e53935] transition-colors cursor-pointer"
+                        >
+                          <TrashIcon size={12} />
+                          <span>Delete lens</span>
+                        </button>
+                      )}
+                    </motion.section>
+                  )}
+                </AnimatePresence>
+              </motion.div>
+            ) : tab === "filter" ? (
               <motion.div
                 key="filter-pane"
                 initial={{ opacity: 0, y: 6 }}
@@ -160,7 +386,6 @@ export function StudioDrawer({
                 transition={{ duration: 0.16, ease: [0.2, 0, 0, 1] }}
                 className="space-y-5"
               >
-                {/* Presets with real color-grade swatches */}
                 <section className="space-y-2.5">
                   <div className="font-telemetry text-[10px] tracking-[0.1em] text-[#555c6b]">
                     PRESETS
@@ -198,13 +423,12 @@ export function StudioDrawer({
                   </div>
                 </section>
 
-                {/* Photomator / Darkroom precision sliders */}
                 <section className="space-y-3">
                   <div className="flex items-center justify-between">
                     <span className="font-telemetry text-[10px] tracking-[0.1em] text-[#555c6b]">
                       GRADE
                     </span>
-                    <Tip label="Reset all sliders" side="left">
+                    <Tip label="Reset sliders" side="left">
                       <button
                         type="button"
                         onClick={onResetColor}
@@ -291,11 +515,7 @@ export function StudioDrawer({
                   </div>
                 </section>
 
-                {/* Save / Delete custom JSON filter */}
                 <section className="space-y-2">
-                  <div className="font-telemetry text-[10px] tracking-[0.1em] text-[#555c6b]">
-                    SAVE PRESET
-                  </div>
                   <form
                     onSubmit={(e) => {
                       e.preventDefault();
@@ -311,7 +531,7 @@ export function StudioDrawer({
                       value={filterDraft}
                       onChange={(e) => setFilterDraft(e.target.value)}
                       placeholder="Filter name"
-                      className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-[#13161c] border border-[#222732] focus:border-[#f5a623]/75 outline-none text-[12px] text-[#eceef2] placeholder:text-[#4d5361] transition-colors"
+                      className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-[#13161c] border border-[#222732] focus:border-[#f5a623]/75 outline-none text-[12px] text-[#eceef2] placeholder:text-[#4d5361]"
                     />
                     <motion.button
                       type="submit"
@@ -329,7 +549,7 @@ export function StudioDrawer({
                       className="flex items-center gap-1.5 text-[11px] text-[#7d8494] hover:text-[#e53935] transition-colors cursor-pointer"
                     >
                       <TrashIcon size={12} />
-                      <span>Delete selected preset</span>
+                      <span>Delete preset</span>
                     </button>
                   )}
                 </section>
@@ -345,7 +565,7 @@ export function StudioDrawer({
               >
                 <section className="space-y-2.5">
                   <div className="font-telemetry text-[10px] tracking-[0.1em] text-[#555c6b]">
-                    BUILT-IN
+                    FRAMES
                   </div>
                   <div className="grid grid-cols-2 gap-1.5">
                     {(
@@ -380,7 +600,7 @@ export function StudioDrawer({
                 <section className="space-y-2.5">
                   <div className="flex items-center justify-between">
                     <span className="font-telemetry text-[10px] tracking-[0.1em] text-[#555c6b]">
-                      CUSTOM PNG / PRESETS
+                      PNG ASSETS
                     </span>
                     <div className="flex items-center gap-0.5">
                       <Tip label="Open overlays folder" side="top">
@@ -392,7 +612,7 @@ export function StudioDrawer({
                           <FolderOpenIcon size={14} />
                         </button>
                       </Tip>
-                      <Tip label="Rescan overlays" side="top">
+                      <Tip label="Rescan" side="top">
                         <button
                           type="button"
                           onClick={() => {
@@ -413,12 +633,7 @@ export function StudioDrawer({
                     </div>
                   </div>
 
-                  {overlayAssets.length === 0 ? (
-                    <div className="p-3 rounded-xl bg-[#13161c] border border-dashed border-[#232834] text-[11.5px] text-[#5c6372]">
-                      Drop transparent <code className="font-telemetry text-[#8a909e]">.png</code>{" "}
-                      files into <code className="font-telemetry text-[#8a909e]">overlays/</code>
-                    </div>
-                  ) : (
+                  {overlayAssets.length > 0 && (
                     <div className="space-y-1.5">
                       {overlayAssets.map((asset) => {
                         const selected =
@@ -436,7 +651,6 @@ export function StudioDrawer({
                             }`}
                           >
                             {asset.name}
-                            {asset.isPresetJson ? " (preset)" : ""}
                           </motion.button>
                         );
                       })}
@@ -453,10 +667,6 @@ export function StudioDrawer({
                       transition={{ duration: 0.16 }}
                       className="space-y-3"
                     >
-                      <div className="font-telemetry text-[10px] tracking-[0.1em] text-[#555c6b]">
-                        TRANSFORM
-                      </div>
-
                       <div className="space-y-2.5 p-3 rounded-xl bg-[#13161c] border border-[#1d212b]">
                         <PrecisionSlider
                           label="Opacity"
@@ -548,8 +758,8 @@ export function StudioDrawer({
                           type="text"
                           value={overlayDraft}
                           onChange={(e) => setOverlayDraft(e.target.value)}
-                          placeholder="Overlay preset name"
-                          className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-[#13161c] border border-[#222732] focus:border-[#f5a623]/75 outline-none text-[12px] text-[#eceef2] placeholder:text-[#4d5361] transition-colors"
+                          placeholder="Overlay name"
+                          className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-[#13161c] border border-[#222732] focus:border-[#f5a623]/75 outline-none text-[12px] text-[#eceef2] placeholder:text-[#4d5361]"
                         />
                         <motion.button
                           type="submit"

@@ -1,6 +1,13 @@
 import { CornersInIcon, WebcamSlashIcon } from "@phosphor-icons/react";
 import { AnimatePresence, motion } from "motion/react";
-import { useEffect, useRef, useState } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
+import { FaceTracker } from "../lib/faceTracker";
+import {
+  StickerCache,
+  compileLensScript,
+  createLensApi,
+  type CompiledLensFn,
+} from "../lib/lensEngine";
 import {
   type AspectRatioLabel,
   type ColorParams,
@@ -16,12 +23,17 @@ export interface ToastMessage {
   isError: boolean;
 }
 
+export interface ViewfinderHandle {
+  captureCompositePng: () => Promise<Uint8Array | null>;
+}
+
 interface ViewfinderProps {
   streamUrl: string | null;
   baseUrl: string;
   aspectRatio: AspectRatioLabel;
   colorParams: ColorParams;
   overlayState: OverlayState;
+  lensScript: string;
   mirror: boolean;
   guide: GuideOverlay;
   cleanHud: boolean;
@@ -30,47 +42,100 @@ interface ViewfinderProps {
   emptyMessage: string;
   toast: ToastMessage | null;
   onFrameMetrics: (dims: [number, number], fps: number) => void;
+  onLensError: (error: string | null) => void;
   onRescan: () => void;
   onExitCleanHud: () => void;
 }
 
-export function Viewfinder({
-  streamUrl,
-  baseUrl,
-  aspectRatio,
-  colorParams,
-  overlayState,
-  mirror,
-  guide,
-  cleanHud,
-  isRecording,
-  flashSeq,
-  emptyMessage,
-  toast,
-  onFrameMetrics,
-  onRescan,
-  onExitCleanHud,
-}: ViewfinderProps) {
+export const Viewfinder = forwardRef<ViewfinderHandle, ViewfinderProps>(function Viewfinder(
+  {
+    streamUrl,
+    baseUrl,
+    aspectRatio,
+    colorParams,
+    overlayState,
+    lensScript,
+    mirror,
+    guide,
+    cleanHud,
+    isRecording,
+    flashSeq,
+    emptyMessage,
+    toast,
+    onFrameMetrics,
+    onLensError,
+    onRescan,
+    onExitCleanHud,
+  },
+  ref,
+) {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const arCanvasRef = useRef<HTMLCanvasElement>(null);
   const rendererRef = useRef<WebGLCameraRenderer | null>(null);
+  const trackerRef = useRef<FaceTracker | null>(null);
+  const stickersRef = useRef<StickerCache>(new StickerCache());
+  const compiledLensRef = useRef<CompiledLensFn | null>(null);
+  const startTimeRef = useRef<number>(performance.now());
   const seedRef = useRef(0);
+  const lastLensErrorRef = useRef<string | null>(null);
 
   const [hasSignal, setHasSignal] = useState(false);
   const [boxSize, setBoxSize] = useState<[number, number]>([0, 0]);
   const [canvasAspect, setCanvasAspect] = useState(16 / 9);
   const [flashing, setFlashing] = useState(false);
+  const [trackerLoading, setTrackerLoading] = useState(false);
 
   const paramsRef = useRef({
     ratio: aspectRatio,
     color: colorParams,
     overlay: overlayState,
     mirror,
+    baseUrl,
   });
-  paramsRef.current = { ratio: aspectRatio, color: colorParams, overlay: overlayState, mirror };
+  paramsRef.current = {
+    ratio: aspectRatio,
+    color: colorParams,
+    overlay: overlayState,
+    mirror,
+    baseUrl,
+  };
 
   const metricsCbRef = useRef(onFrameMetrics);
   metricsCbRef.current = onFrameMetrics;
+
+  const lensErrorCbRef = useRef(onLensError);
+  lensErrorCbRef.current = onLensError;
+
+  const reportLensError = (err: string | null) => {
+    if (lastLensErrorRef.current !== err) {
+      lastLensErrorRef.current = err;
+      lensErrorCbRef.current(err);
+    }
+  };
+
+  // Expose composite WebGL2 + Face AR PNG snapshot for WYSIWYG photo capture.
+  useImperativeHandle(ref, () => ({
+    captureCompositePng: async () => {
+      const glCanvas = canvasRef.current;
+      if (!glCanvas || glCanvas.width === 0 || glCanvas.height === 0) return null;
+      const out = document.createElement("canvas");
+      out.width = glCanvas.width;
+      out.height = glCanvas.height;
+      const ctx = out.getContext("2d");
+      if (!ctx) return null;
+      ctx.drawImage(glCanvas, 0, 0);
+      const arCanvas = arCanvasRef.current;
+      if (arCanvas && arCanvas.width === out.width && arCanvas.height === out.height) {
+        ctx.drawImage(arCanvas, 0, 0);
+      }
+      const blob = await new Promise<Blob | null>((resolve) =>
+        out.toBlob(resolve, "image/png"),
+      );
+      if (!blob) return null;
+      return new Uint8Array(await blob.arrayBuffer());
+    },
+  }));
 
   useEffect(() => {
     if (flashSeq === 0) return;
@@ -98,8 +163,44 @@ export function Viewfinder({
     return () => {
       renderer.dispose();
       rendererRef.current = null;
+      trackerRef.current?.dispose();
+      trackerRef.current = null;
     };
   }, []);
+
+  // Compile lens script only when it changes and lazy-load MediaPipe FaceTracker on demand.
+  useEffect(() => {
+    const { fn, error } = compileLensScript(lensScript);
+    compiledLensRef.current = fn;
+    reportLensError(error);
+
+    if (!fn) {
+      const arCanvas = arCanvasRef.current;
+      const ctx = arCanvas?.getContext("2d");
+      if (arCanvas && ctx) ctx.clearRect(0, 0, arCanvas.width, arCanvas.height);
+      setTrackerLoading(false);
+      return;
+    }
+
+    if (!trackerRef.current) {
+      trackerRef.current = new FaceTracker();
+    }
+    const tracker = trackerRef.current;
+    if (tracker.isReady()) return;
+
+    let cancelled = false;
+    setTrackerLoading(true);
+    void tracker.ensureReady().then((ok) => {
+      if (cancelled) return;
+      setTrackerLoading(false);
+      if (!ok) {
+        reportLensError(tracker.error() ?? "Face tracker failed to load");
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [lensScript]);
 
   // Re-render current GPU texture immediately when sliders, ratio, mirror, or overlay change.
   useEffect(() => {
@@ -135,7 +236,7 @@ export function Viewfinder({
     };
   }, [baseUrl, overlayState.kind, overlayState.value]);
 
-  // Pipelined binary `/frames` stream with latest-frame-wins drop queue -> createImageBitmap -> WebGL2.
+  // Pipelined binary `/frames` stream with latest-frame-wins drop queue -> WebGL2 -> Face AR pass.
   useEffect(() => {
     if (!streamUrl || !baseUrl) {
       setHasSignal(false);
@@ -150,6 +251,39 @@ export function Viewfinder({
     let lastDims: [number, number] | null = null;
     let pendingJpeg: Uint8Array<ArrayBuffer> | null = null;
     let decoding = false;
+
+    const runFaceLensPass = (outW: number, outH: number, now: number) => {
+      const arCanvas = arCanvasRef.current;
+      const glCanvas = canvasRef.current;
+      if (!arCanvas || !glCanvas) return;
+
+      if (arCanvas.width !== outW || arCanvas.height !== outH) {
+        arCanvas.width = outW;
+        arCanvas.height = outH;
+      }
+
+      const ctx = arCanvas.getContext("2d");
+      if (!ctx) return;
+      ctx.clearRect(0, 0, outW, outH);
+
+      const fn = compiledLensRef.current;
+      const tracker = trackerRef.current;
+      if (!fn || !tracker || !tracker.isReady()) return;
+
+      const faces = tracker.detect(glCanvas, now);
+      if (faces.length === 0) return;
+
+      const lensApi = createLensApi(ctx, paramsRef.current.baseUrl, stickersRef.current);
+      const timeSec = (now - startTimeRef.current) * 0.001;
+      try {
+        for (const face of faces) {
+          fn(lensApi, face, timeSec, ctx);
+        }
+        reportLensError(null);
+      } catch (err) {
+        reportLensError(err instanceof Error ? err.message : String(err));
+      }
+    };
 
     const drainDecode = async () => {
       if (decoding) return;
@@ -172,6 +306,9 @@ export function Viewfinder({
           bitmap.close();
 
           if (dims) {
+            const now = performance.now();
+            runFaceLensPass(dims[0], dims[1], now);
+
             frameCount += 1;
             const wasEmpty = lastDims === null;
             if (lastDims === null || lastDims[0] !== dims[0] || lastDims[1] !== dims[1]) {
@@ -183,7 +320,6 @@ export function Viewfinder({
               }
             }
 
-            const now = performance.now();
             if (now - windowStart >= 1000) {
               const fps = (frameCount * 1000) / Math.max(1, now - windowStart);
               metricsCbRef.current(dims, fps);
@@ -200,7 +336,6 @@ export function Viewfinder({
     };
 
     const enqueueFrame = (bytes: Uint8Array<ArrayBuffer>) => {
-      // Latest-frame-wins: overwrite any unstarted frame so latency stays <= 1 frame.
       pendingJpeg = bytes;
       void drainDecode();
     };
@@ -303,6 +438,10 @@ export function Viewfinder({
         }}
       >
         <canvas ref={canvasRef} className="w-full h-full block" />
+        <canvas
+          ref={arCanvasRef}
+          className="pointer-events-none absolute inset-0 w-full h-full block"
+        />
 
         {guide !== "off" && <GuideOverlaySvg guide={guide} />}
 
@@ -333,6 +472,19 @@ export function Viewfinder({
           </motion.button>
         </div>
       )}
+
+      <AnimatePresence>
+        {trackerLoading && (
+          <motion.div
+            initial={{ opacity: 0, y: -6 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0 }}
+            className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 px-3 py-1 rounded-md bg-[#111318]/90 border border-[#252a36] font-telemetry text-[11px] text-[#f5a623]"
+          >
+            Loading face tracker...
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       <AnimatePresence>
         {cleanHud && (
@@ -374,7 +526,7 @@ export function Viewfinder({
       </AnimatePresence>
     </main>
   );
-}
+});
 
 function GuideOverlaySvg({ guide }: { guide: GuideOverlay }) {
   return (

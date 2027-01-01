@@ -4,7 +4,7 @@ import { ControlDeck } from "./components/ControlDeck";
 import { GalleryView } from "./components/GalleryView";
 import { StudioDrawer } from "./components/StudioDrawer";
 import { TopHud } from "./components/TopHud";
-import { Viewfinder, type ToastMessage } from "./components/Viewfinder";
+import { Viewfinder, type ToastMessage, type ViewfinderHandle } from "./components/Viewfinder";
 import { api } from "./lib/api";
 import {
   ASPECT_RATIOS,
@@ -18,12 +18,15 @@ import {
   type ColorPresetDto,
   type DeviceDto,
   type GuideOverlay,
+  type LensPresetDto,
   type OverlayAssetDto,
   type OverlayState,
   type PhotoDto,
 } from "./lib/types";
 
 export function App() {
+  const viewfinderRef = useRef<ViewfinderHandle>(null);
+
   const [baseUrl, setBaseUrl] = useState("");
   const [streamRev, setStreamRev] = useState(0);
   const [devices, setDevices] = useState<DeviceDto[]>([]);
@@ -50,6 +53,13 @@ export function App() {
   const [overlayState, setOverlayState] = useState<OverlayState>(DEFAULT_OVERLAY);
   const [overlayAssets, setOverlayAssets] = useState<OverlayAssetDto[]>([]);
 
+  // Face AR Lens state
+  const [lensPresets, setLensPresets] = useState<LensPresetDto[]>([]);
+  const [activeLensName, setActiveLensName] = useState("None");
+  const [activeLensFile, setActiveLensFile] = useState<string | null>(null);
+  const [lensScript, setLensScript] = useState("");
+  const [lensError, setLensError] = useState<string | null>(null);
+
   // Gallery state
   const [galleryOpen, setGalleryOpen] = useState(false);
   const [photos, setPhotos] = useState<PhotoDto[]>([]);
@@ -75,10 +85,11 @@ export function App() {
       setAspectRatio(boot.aspectRatio);
       setColorPresets(boot.colorPresets);
       setOverlayAssets(boot.overlayAssets);
+      setLensPresets(boot.lensPresets);
       setPhotos(boot.photos);
       setIsRecording(boot.isRecording);
       if (boot.devices.length === 0) {
-        setEmptyMessage("No cameras found. Connect a webcam and rescan.");
+        setEmptyMessage("No cameras found");
       } else if (boot.selectedDevice !== null) {
         setStreamRev((r) => r + 1);
       }
@@ -164,7 +175,15 @@ export function App() {
   const handleShutter = useCallback(async () => {
     if (mode === "photo") {
       try {
-        const saved = await api.takePhoto();
+        let saved: PhotoDto;
+        if (lensScript.trim().length > 0) {
+          // WYSIWYG composite capture (WebGL2 grade + Face AR lens).
+          const pngBytes = await viewfinderRef.current?.captureCompositePng();
+          if (!pngBytes) throw new Error("No canvas frame available");
+          saved = await api.saveRenderedPhoto(Array.from(pngBytes));
+        } else {
+          saved = await api.takePhoto();
+        }
         setFlashSeq((s) => s + 1);
         setPhotos((prev) => [saved, ...prev]);
         showToast(`Saved ${saved.fileName}`);
@@ -192,7 +211,7 @@ export function App() {
         showToast(`Record failed: ${err}`, true);
       }
     }
-  }, [isRecording, mode, showToast]);
+  }, [isRecording, lensScript, mode, showToast]);
 
   const handleOpenGallery = useCallback(async () => {
     try {
@@ -221,8 +240,15 @@ export function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA") return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target?.tagName === "INPUT" ||
+        target?.tagName === "TEXTAREA" ||
+        target?.isContentEditable ||
+        target?.closest(".cm-editor")
+      ) {
+        return;
+      }
 
       if (galleryOpen) {
         if (e.key === "Escape") {
@@ -274,7 +300,8 @@ export function App() {
 
   const effectsCount =
     (isColorNeutral(colorParams) ? 0 : 1) +
-    (overlayState.kind !== "none" && overlayState.opacity > 1e-3 ? 1 : 0);
+    (overlayState.kind !== "none" && overlayState.opacity > 1e-3 ? 1 : 0) +
+    (lensScript.trim().length > 0 ? 1 : 0);
 
   const streamUrl =
     baseUrl && selectedDevice !== null ? `${baseUrl}/stream?v=${streamRev}` : null;
@@ -299,11 +326,13 @@ export function App() {
 
       <div className="flex-1 min-h-0 flex">
         <Viewfinder
+          ref={viewfinderRef}
           streamUrl={streamUrl}
           baseUrl={baseUrl}
           aspectRatio={aspectRatio}
           colorParams={colorParams}
           overlayState={overlayState}
+          lensScript={lensScript}
           mirror={mirror}
           guide={guide}
           cleanHud={cleanHud}
@@ -315,6 +344,7 @@ export function App() {
             setOutputDims(dims);
             setMeasuredFps(fps);
           }}
+          onLensError={setLensError}
           onRescan={handleRescan}
           onExitCleanHud={() => setCleanHud(false)}
         />
@@ -329,6 +359,11 @@ export function App() {
               colorParams={colorParams}
               overlayState={overlayState}
               overlayAssets={overlayAssets}
+              lensPresets={lensPresets}
+              activeLensName={activeLensName}
+              activeLensFile={activeLensFile}
+              lensScript={lensScript}
+              lensError={lensError}
               onClose={() => setStudioOpen(false)}
               onSelectColorPreset={(p) => handleUpdateColor(p.params, p.name, p.fileName)}
               onChangeColorParams={(p) => handleUpdateColor(p)}
@@ -381,6 +416,41 @@ export function App() {
                 }
               }}
               onOpenOverlaysFolder={() => void api.openFolder("overlays")}
+              onSelectLens={(name, script, fileName) => {
+                setActiveLensName(name);
+                setActiveLensFile(fileName);
+                setLensScript(script);
+              }}
+              onChangeLensScript={(script) => {
+                setLensScript(script);
+                setActiveLensName("Custom");
+                setActiveLensFile(null);
+              }}
+              onSaveLensPreset={async (name, script) => {
+                try {
+                  const updated = await api.saveLensPreset(name, script);
+                  setLensPresets(updated);
+                  const created = updated.find((l) => l.name === name);
+                  setActiveLensName(name);
+                  setActiveLensFile(created?.fileName ?? null);
+                  showToast(`Saved lens "${name}"`);
+                } catch (err) {
+                  showToast(String(err), true);
+                }
+              }}
+              onDeleteLensPreset={async (fileName) => {
+                try {
+                  const updated = await api.deleteLensPreset(fileName);
+                  setLensPresets(updated);
+                  setActiveLensName("None");
+                  setActiveLensFile(null);
+                  setLensScript("");
+                  showToast("Deleted lens");
+                } catch (err) {
+                  showToast(String(err), true);
+                }
+              }}
+              onOpenLensesFolder={() => void api.openFolder("lenses")}
             />
           )}
         </AnimatePresence>
