@@ -203,7 +203,10 @@ export class FaceTracker {
 
     this.initPromise = (async () => {
       try {
-        const vision = await FilesetResolver.forVisionTasks("/mediapipe/wasm");
+        const base = globalThis.location?.href ?? "http://localhost/";
+        const wasmRoot = new URL("/mediapipe/wasm", base).href;
+        const modelPath = new URL("/mediapipe/face_landmarker.task", base).href;
+        const vision = await FilesetResolver.forVisionTasks(wasmRoot);
         const opts = {
           runningMode: "VIDEO" as const,
           numFaces: 1,
@@ -215,7 +218,7 @@ export class FaceTracker {
         try {
           this.landmarker = await FaceLandmarker.createFromOptions(vision, {
             baseOptions: {
-              modelAssetPath: "/mediapipe/face_landmarker.task",
+              modelAssetPath: modelPath,
               delegate: "GPU",
             },
             ...opts,
@@ -223,7 +226,7 @@ export class FaceTracker {
         } catch {
           this.landmarker = await FaceLandmarker.createFromOptions(vision, {
             baseOptions: {
-              modelAssetPath: "/mediapipe/face_landmarker.task",
+              modelAssetPath: modelPath,
               delegate: "CPU",
             },
             ...opts,

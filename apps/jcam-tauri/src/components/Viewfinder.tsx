@@ -1,7 +1,7 @@
 import { CornersInIcon, WebcamSlashIcon } from "@phosphor-icons/react";
 import { AnimatePresence, motion } from "motion/react";
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
-import { FaceTracker } from "../lib/faceTracker";
+import { AsyncFaceTracker } from "../lib/asyncFaceTracker";
 import {
   StickerCache,
   compileLensScript,
@@ -74,8 +74,7 @@ export const Viewfinder = forwardRef<ViewfinderHandle, ViewfinderProps>(function
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const arCanvasRef = useRef<HTMLCanvasElement>(null);
   const rendererRef = useRef<WebGLCameraRenderer | null>(null);
-  const trackerRef = useRef<FaceTracker | null>(null);
-  const detectCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const trackerRef = useRef<AsyncFaceTracker | null>(null);
   const stickersRef = useRef<StickerCache>(new StickerCache());
   const compiledLensRef = useRef<CompiledLensFn | null>(null);
   const startTimeRef = useRef<number>(performance.now());
@@ -126,10 +125,12 @@ export const Viewfinder = forwardRef<ViewfinderHandle, ViewfinderProps>(function
       out.height = glCanvas.height;
       const ctx = out.getContext("2d");
       if (!ctx) return null;
+      // Re-render current VRAM texture in this tick so preserveDrawingBuffer stays false for speed.
+      rendererRef.current?.rerender({ ...paramsRef.current, seed: seedRef.current });
       ctx.drawImage(glCanvas, 0, 0);
       const arCanvas = arCanvasRef.current;
-      if (arCanvas && arCanvas.width === out.width && arCanvas.height === out.height) {
-        ctx.drawImage(arCanvas, 0, 0);
+      if (arCanvas && arCanvas.width > 0 && arCanvas.height > 0 && compiledLensRef.current) {
+        ctx.drawImage(arCanvas, 0, 0, out.width, out.height);
       }
       const blob = await new Promise<Blob | null>((resolve) =>
         out.toBlob(resolve, "image/png"),
@@ -185,7 +186,7 @@ export const Viewfinder = forwardRef<ViewfinderHandle, ViewfinderProps>(function
     }
 
     if (!trackerRef.current) {
-      trackerRef.current = new FaceTracker();
+      trackerRef.current = new AsyncFaceTracker();
     }
     const tracker = trackerRef.current;
     if (tracker.isReady()) return;
@@ -265,50 +266,46 @@ export const Viewfinder = forwardRef<ViewfinderHandle, ViewfinderProps>(function
       outH: number,
       now: number,
     ) => {
-      const arCanvas = arCanvasRef.current;
-      if (!arCanvas) return;
-
-      if (arCanvas.width !== outW || arCanvas.height !== outH) {
-        arCanvas.width = outW;
-        arCanvas.height = outH;
-      }
-
-      const ctx = arCanvas.getContext("2d");
-      if (!ctx) return;
-      ctx.clearRect(0, 0, outW, outH);
-
+      // Early-exit before touching the 2D canvas so WebKitGTK skips 2D compositing when no lens is active.
       const fn = compiledLensRef.current;
       const tracker = trackerRef.current;
       if (!fn || !tracker || !tracker.isReady()) return;
 
-      // Downscale cropped/mirrored frame onto a small 320px 2D canvas to avoid 1080p GPU->CPU readback.
-      const maxDetectSide = 320;
-      const scale = Math.min(1, maxDetectSide / Math.max(outW, outH));
-      const detW = Math.max(64, Math.round(outW * scale));
-      const detH = Math.max(64, Math.round(outH * scale));
-      if (!detectCanvasRef.current) {
-        detectCanvasRef.current = document.createElement("canvas");
-      }
-      const detCanvas = detectCanvasRef.current;
-      if (detCanvas.width !== detW || detCanvas.height !== detH) {
-        detCanvas.width = detW;
-        detCanvas.height = detH;
-      }
-      const detCtx = detCanvas.getContext("2d");
-      if (!detCtx) return;
+      const arCanvas = arCanvasRef.current;
+      if (!arCanvas) return;
 
+      // Cap 2D AR canvas at 960px max side (4x less Cairo clear/upload cost vs 1080p).
+      const arScale = Math.min(1, 960 / Math.max(outW, outH));
+      const arW = Math.max(1, Math.round(outW * arScale));
+      const arH = Math.max(1, Math.round(outH * arScale));
+
+      if (arCanvas.width !== arW || arCanvas.height !== arH) {
+        arCanvas.width = arW;
+        arCanvas.height = arH;
+      }
+
+      const ctx = arCanvas.getContext("2d");
+      if (!ctx) return;
+      ctx.clearRect(0, 0, arW, arH);
+
+      // Non-blocking submit to dedicated Web Worker (skips if worker is mid-inference).
       const [cropW, cropH] = cropDimensions(bitmap.width, bitmap.height, paramsRef.current.ratio);
       const sx = Math.floor((bitmap.width - cropW) * 0.5);
       const sy = Math.floor((bitmap.height - cropH) * 0.5);
-      detCtx.save();
-      if (paramsRef.current.mirror) {
-        detCtx.translate(detW, 0);
-        detCtx.scale(-1, 1);
-      }
-      detCtx.drawImage(bitmap, sx, sy, cropW, cropH, 0, 0, detW, detH);
-      detCtx.restore();
+      tracker.submitFrame(
+        bitmap,
+        sx,
+        sy,
+        cropW,
+        cropH,
+        arW,
+        arH,
+        paramsRef.current.mirror,
+        now,
+      );
 
-      const faces = tracker.detect(detCanvas, outW, outH, now);
+      // Draw immediately using latest smoothed landmarks so video stays locked at 30 FPS.
+      const faces = tracker.faces();
       if (faces.length === 0) return;
 
       const lensApi = createLensApi(ctx, paramsRef.current.baseUrl, stickersRef.current);

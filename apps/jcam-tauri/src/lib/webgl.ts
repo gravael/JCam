@@ -193,7 +193,8 @@ export class WebGLCameraRenderer {
     const gl = canvas.getContext("webgl2", {
       alpha: false,
       antialias: false,
-      preserveDrawingBuffer: true,
+      preserveDrawingBuffer: false,
+      desynchronized: true,
       powerPreference: "high-performance",
     });
     if (!gl) {
