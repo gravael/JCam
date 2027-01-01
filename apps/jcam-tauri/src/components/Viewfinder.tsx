@@ -53,8 +53,8 @@ export function Viewfinder({
 }: ViewfinderProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const imgRef = useRef<HTMLImageElement>(null);
   const rendererRef = useRef<WebGLCameraRenderer | null>(null);
+  const seedRef = useRef(0);
 
   const [hasSignal, setHasSignal] = useState(false);
   const [boxSize, setBoxSize] = useState<[number, number]>([0, 0]);
@@ -101,18 +101,33 @@ export function Viewfinder({
     };
   }, []);
 
+  // Re-render current GPU texture immediately when sliders, ratio, mirror, or overlay change.
+  useEffect(() => {
+    const dims = rendererRef.current?.rerender({
+      ...paramsRef.current,
+      seed: seedRef.current,
+    });
+    if (dims) {
+      setCanvasAspect(dims[0] / Math.max(1, dims[1]));
+    }
+  }, [aspectRatio, colorParams, overlayState, mirror]);
+
   useEffect(() => {
     const renderer = rendererRef.current;
     if (!renderer) return;
     if (overlayState.kind !== "png" || !overlayState.value) {
       renderer.clearOverlayTexture();
+      renderer.rerender({ ...paramsRef.current, seed: seedRef.current });
       return;
     }
     let cancelled = false;
     const ovlImg = new Image();
     ovlImg.crossOrigin = "anonymous";
     ovlImg.onload = () => {
-      if (!cancelled) rendererRef.current?.setOverlayImage(ovlImg);
+      if (!cancelled) {
+        rendererRef.current?.setOverlayImage(ovlImg);
+        rendererRef.current?.rerender({ ...paramsRef.current, seed: seedRef.current });
+      }
     };
     ovlImg.src = `${baseUrl}/overlay/${encodeURIComponent(overlayState.value)}`;
     return () => {
@@ -120,51 +135,88 @@ export function Viewfinder({
     };
   }, [baseUrl, overlayState.kind, overlayState.value]);
 
+  // Keep-alive HTTP/1.1 `/frame?after=<seq>` loop + off-thread createImageBitmap -> WebGL2.
   useEffect(() => {
+    if (!streamUrl || !baseUrl) {
+      setHasSignal(false);
+      return;
+    }
+
     setHasSignal(false);
-  }, [streamUrl]);
-
-  useEffect(() => {
-    if (!streamUrl) return;
-    let rafId = 0;
-    let seed = 0;
-    let lastReport = performance.now();
+    const controller = new AbortController();
+    let cancelled = false;
+    let lastSeq = 0;
     let frameCount = 0;
-    let activeDims: [number, number] | null = null;
+    let windowStart = performance.now();
+    let lastDims: [number, number] | null = null;
 
-    const tick = (now: number) => {
-      const img = imgRef.current;
-      const renderer = rendererRef.current;
-      if (img && renderer && img.complete && img.naturalWidth > 0) {
-        seed = (seed + 1) & 0xffff;
-        const dims = renderer.render(img, {
-          ...paramsRef.current,
-          seed,
-        });
-        if (dims) {
-          if (!activeDims || activeDims[0] !== dims[0] || activeDims[1] !== dims[1]) {
-            activeDims = dims;
-            setCanvasAspect(dims[0] / Math.max(1, dims[1]));
-            setHasSignal(true);
-            metricsCbRef.current(dims, 30);
+    const pump = async () => {
+      while (!cancelled) {
+        try {
+          const res = await fetch(`${baseUrl}/frame?after=${lastSeq}`, {
+            signal: controller.signal,
+            cache: "no-store",
+          });
+          if (!res.ok) {
+            await new Promise((r) => setTimeout(r, 180));
+            continue;
           }
-          frameCount += 1;
+
+          const seqHdr = res.headers.get("X-Frame-Seq");
+          if (seqHdr) {
+            const parsed = Number.parseInt(seqHdr, 10);
+            if (Number.isFinite(parsed)) lastSeq = parsed;
+          }
+
+          const blob = await res.blob();
+          if (cancelled) return;
+
+          const bitmap = await createImageBitmap(blob);
+          if (cancelled) {
+            bitmap.close();
+            return;
+          }
+
+          seedRef.current = (seedRef.current + 1) & 0xffff;
+          const dims = rendererRef.current?.renderSource(bitmap, bitmap.width, bitmap.height, {
+            ...paramsRef.current,
+            seed: seedRef.current,
+          });
+          bitmap.close();
+
+          if (dims) {
+            frameCount += 1;
+            const wasEmpty = lastDims === null;
+            if (lastDims === null || lastDims[0] !== dims[0] || lastDims[1] !== dims[1]) {
+              lastDims = dims;
+              setCanvasAspect(dims[0] / Math.max(1, dims[1]));
+              if (wasEmpty) {
+                setHasSignal(true);
+                metricsCbRef.current(dims, 30);
+              }
+            }
+
+            const now = performance.now();
+            if (now - windowStart >= 1000) {
+              const fps = (frameCount * 1000) / Math.max(1, now - windowStart);
+              metricsCbRef.current(dims, fps);
+              frameCount = 0;
+              windowStart = now;
+            }
+          }
+        } catch {
+          if (cancelled) return;
+          await new Promise((r) => setTimeout(r, 200));
         }
       }
-
-      if (activeDims && now - lastReport >= 1000) {
-        const fps = Math.min(30, (frameCount * 1000) / Math.max(1, now - lastReport));
-        metricsCbRef.current(activeDims, fps);
-        frameCount = 0;
-        lastReport = now;
-      }
-
-      rafId = requestAnimationFrame(tick);
     };
 
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, [streamUrl]);
+    void pump();
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [baseUrl, streamUrl]);
 
   const pad = cleanHud ? 0 : 10;
   const availW = Math.max(0, boxSize[0] - pad * 2);
@@ -181,20 +233,14 @@ export function Viewfinder({
       ref={containerRef}
       className="relative flex-1 min-w-0 min-h-0 bg-[#07080a] flex items-center justify-center overflow-hidden"
     >
-      {streamUrl && (
-        <img
-          ref={imgRef}
-          src={streamUrl}
-          crossOrigin="anonymous"
-          alt=""
-          className="fixed w-px h-px opacity-0 pointer-events-none"
-        />
-      )}
-
       <div
-        className={`relative overflow-hidden transition-[box-shadow] duration-150 ${
-          hasSignal ? "opacity-100" : "opacity-0 pointer-events-none absolute"
-        } ${isRecording ? "ring-2 ring-[#e53935]" : "ring-1 ring-[#1d212a]"}`}
+        className={
+          hasSignal
+            ? `relative overflow-hidden transition-[box-shadow] duration-150 ${
+                isRecording ? "ring-2 ring-[#e53935]" : "ring-1 ring-[#1d212a]"
+              }`
+            : "hidden"
+        }
         style={{
           width: `${Math.max(1, Math.floor(fitW))}px`,
           height: `${Math.max(1, Math.floor(fitH))}px`,
@@ -218,19 +264,16 @@ export function Viewfinder({
       </div>
 
       {!hasSignal && (
-        <div className="relative w-[360px] h-[190px] flex flex-col items-center justify-center gap-3 rounded-xl border border-[#1d212a] bg-[#0c0e12]/70">
-          <WebcamSlashIcon size={24} className="text-[#4f5563]" />
-          <span className="font-telemetry text-[11.5px] tracking-[0.12em] text-[#8a909e]">
-            NO VIDEO SIGNAL
-          </span>
-          <p className="text-[12px] text-[#555c6b] text-center px-6">{emptyMessage}</p>
+        <div className="w-[300px] h-[160px] flex flex-col items-center justify-center gap-3 rounded-xl border border-[#1d212a] bg-[#0c0e12]/70">
+          <WebcamSlashIcon size={22} className="text-[#4f5563]" />
+          <p className="text-[12px] text-[#7d8494] text-center px-5">{emptyMessage}</p>
           <motion.button
             type="button"
             whileTap={{ scale: 0.96 }}
             onClick={onRescan}
-            className="mt-1 px-3.5 py-1.5 rounded-lg bg-[#171b22] hover:bg-[#212630] border border-[#272c38] text-[12px] font-medium text-[#eceef2] transition-colors cursor-pointer"
+            className="px-3.5 py-1.5 rounded-lg bg-[#171b22] hover:bg-[#212630] border border-[#272c38] text-[12px] font-medium text-[#eceef2] transition-colors cursor-pointer"
           >
-            Scan Cameras
+            Rescan
           </motion.button>
         </div>
       )}

@@ -4,12 +4,14 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use image::codecs::jpeg::JpegEncoder;
 use jcam_capture::{PacketSnapshot, RawStreamSubscriber};
 
 /// Ephemeral loopback-only HTTP server delivering:
-/// - `GET /stream` — live MJPEG multipart stream (zero-copy when camera outputs MJPEG)
+/// - `GET /frame?after=<seq>` — HTTP/1.1 keep-alive single-JPEG long-poll (reliable in WebKitGTK)
+/// - `GET /stream` — live MJPEG multipart stream
 /// - `GET /photo/<filename>` — saved capture images from `captures/`
 /// - `GET /overlay/<filename>` — custom transparent PNG overlays from `overlays/`
 pub struct LocalMediaServer {
@@ -29,6 +31,8 @@ impl LocalMediaServer {
             .spawn(move || {
                 for incoming in listener.incoming() {
                     let Ok(stream) = incoming else { continue };
+                    let _ = stream.set_nodelay(true);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
                     let sub_ref = Arc::clone(&server_sub);
                     let cap_dir = captures_dir.clone();
                     let ovl_dir = overlays_dir.clone();
@@ -65,35 +69,123 @@ fn handle_client(
         Ok(s) => s,
         Err(_) => return,
     });
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).is_err() {
-        return;
-    }
 
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let raw_target = parts.next().unwrap_or("/");
-    if method != "GET" && method != "OPTIONS" {
-        let _ = write_status(&mut stream, "405 Method Not Allowed", b"");
-        return;
-    }
-    if method == "OPTIONS" {
-        let _ = stream.write_all(
-            b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\n\r\n",
-        );
-        return;
-    }
+    // Reuse TCP connection across sequential `/frame` fetches (HTTP/1.1 keep-alive).
+    loop {
+        let mut request_line = String::new();
+        match reader.read_line(&mut request_line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
 
-    let path = raw_target.split('?').next().unwrap_or("/");
-    if path == "/stream" {
-        serve_mjpeg_stream(&mut stream, &subscriber);
-    } else if let Some(name) = path.strip_prefix("/photo/") {
-        serve_static_image(&mut stream, captures_dir, name);
-    } else if let Some(name) = path.strip_prefix("/overlay/") {
-        serve_static_image(&mut stream, overlays_dir, name);
-    } else {
-        let _ = write_status(&mut stream, "404 Not Found", b"not found");
+        // Drain request headers until blank line.
+        let mut close_requested = false;
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if trimmed.eq_ignore_ascii_case("connection: close") {
+                        close_requested = true;
+                    }
+                }
+            }
+        }
+
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let raw_target = parts.next().unwrap_or("/");
+
+        if method == "OPTIONS" {
+            let _ = stream.write_all(
+                concat!(
+                    "HTTP/1.1 204 No Content\r\n",
+                    "Access-Control-Allow-Origin: *\r\n",
+                    "Access-Control-Allow-Methods: GET, OPTIONS\r\n",
+                    "Access-Control-Expose-Headers: X-Frame-Seq\r\n",
+                    "Content-Length: 0\r\n\r\n",
+                )
+                .as_bytes(),
+            );
+            if close_requested {
+                return;
+            }
+            continue;
+        }
+
+        if method != "GET" {
+            let _ = write_status(&mut stream, "405 Method Not Allowed", b"", true);
+            return;
+        }
+
+        let (path, query) = raw_target
+            .split_once('?')
+            .map_or((raw_target, ""), |(p, q)| (p, q));
+
+        if path == "/frame" {
+            let after_seq = parse_query_u64(query, "after").unwrap_or(0);
+            let ok = serve_single_frame(&mut stream, &subscriber, after_seq, close_requested);
+            if !ok || close_requested {
+                return;
+            }
+        } else if path == "/stream" {
+            serve_mjpeg_stream(&mut stream, &subscriber);
+            return;
+        } else if let Some(name) = path.strip_prefix("/photo/") {
+            serve_static_image(&mut stream, captures_dir, name, close_requested);
+            if close_requested {
+                return;
+            }
+        } else if let Some(name) = path.strip_prefix("/overlay/") {
+            serve_static_image(&mut stream, overlays_dir, name, close_requested);
+            if close_requested {
+                return;
+            }
+        } else {
+            let _ = write_status(&mut stream, "404 Not Found", b"not found", true);
+            return;
+        }
     }
+}
+
+fn serve_single_frame(
+    stream: &mut TcpStream,
+    subscriber_slot: &Arc<Mutex<Option<RawStreamSubscriber>>>,
+    after_seq: u64,
+    close: bool,
+) -> bool {
+    let sub = match subscriber_slot.lock().ok().and_then(|g| g.clone()) {
+        Some(sub) => sub,
+        None => {
+            let _ = write_status(stream, "503 Service Unavailable", b"no active camera", true);
+            return false;
+        }
+    };
+
+    let Some(packet) = sub.next_after(after_seq) else {
+        let _ = write_status(stream, "503 Service Unavailable", b"stream closed", true);
+        return false;
+    };
+
+    let Some(jpeg) = packet_to_jpeg(&packet) else {
+        let _ = write_status(stream, "500 Internal Server Error", b"encode failed", true);
+        return false;
+    };
+
+    let conn = if close { "close" } else { "keep-alive" };
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nX-Frame-Seq: {}\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: X-Frame-Seq\r\nConnection: {conn}\r\n\r\n",
+        jpeg.len(),
+        packet.seq,
+    );
+
+    stream.write_all(header.as_bytes()).is_ok()
+        && stream.write_all(&jpeg).is_ok()
+        && stream.flush().is_ok()
 }
 
 fn serve_mjpeg_stream(
@@ -103,7 +195,7 @@ fn serve_mjpeg_stream(
     let mut sub = match subscriber_slot.lock().ok().and_then(|g| g.clone()) {
         Some(sub) => sub,
         None => {
-            let _ = write_status(stream, "503 Service Unavailable", b"no active camera");
+            let _ = write_status(stream, "503 Service Unavailable", b"no active camera", true);
             return;
         }
     };
@@ -144,7 +236,6 @@ fn packet_to_jpeg(packet: &PacketSnapshot) -> Option<Vec<u8>> {
     let frame = packet.decode_rgba().ok()?;
     let mut out = Vec::new();
     let mut enc = JpegEncoder::new_with_quality(&mut out, 85);
-    // JpegEncoder expects RGB8; strip alpha quickly for non-MJPEG webcams.
     let mut rgb = Vec::with_capacity((frame.width() * frame.height() * 3) as usize);
     for px in frame.rgba().as_chunks::<4>().0 {
         rgb.extend_from_slice(&px[0..3]);
@@ -159,16 +250,16 @@ fn packet_to_jpeg(packet: &PacketSnapshot) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn serve_static_image(stream: &mut TcpStream, dir: &Path, encoded_name: &str) {
+fn serve_static_image(stream: &mut TcpStream, dir: &Path, encoded_name: &str, close: bool) {
     let name = percent_decode(encoded_name);
     if !is_safe_filename(&name) {
-        let _ = write_status(stream, "400 Bad Request", b"invalid filename");
+        let _ = write_status(stream, "400 Bad Request", b"invalid filename", close);
         return;
     }
 
     let path = dir.join(&name);
     let Ok(bytes) = fs::read(&path) else {
-        let _ = write_status(stream, "404 Not Found", b"not found");
+        let _ = write_status(stream, "404 Not Found", b"not found", close);
         return;
     };
 
@@ -182,21 +273,37 @@ fn serve_static_image(stream: &mut TcpStream, dir: &Path, encoded_name: &str) {
         "application/octet-stream"
     };
 
+    let conn = if close { "close" } else { "keep-alive" };
     let header = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: {conn}\r\n\r\n",
         bytes.len()
     );
     let _ = stream.write_all(header.as_bytes());
     let _ = stream.write_all(&bytes);
+    let _ = stream.flush();
 }
 
-fn write_status(stream: &mut TcpStream, status: &str, body: &[u8]) -> std::io::Result<()> {
+fn write_status(
+    stream: &mut TcpStream,
+    status: &str,
+    body: &[u8],
+    close: bool,
+) -> std::io::Result<()> {
+    let conn = if close { "close" } else { "keep-alive" };
     let hdr = format!(
-        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: {conn}\r\n\r\n",
         body.len()
     );
     stream.write_all(hdr.as_bytes())?;
-    stream.write_all(body)
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+fn parse_query_u64(query: &str, key: &str) -> Option<u64> {
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == key).then(|| v.parse::<u64>().ok()).flatten()
+    })
 }
 
 pub fn is_safe_filename(name: &str) -> bool {
@@ -243,5 +350,11 @@ mod tests {
     #[test]
     fn percent_decodes_spaces_in_filenames() {
         assert_eq!(percent_decode("my%20overlay%201.png"), "my overlay 1.png");
+    }
+
+    #[test]
+    fn parses_after_seq_query_param() {
+        assert_eq!(parse_query_u64("after=42&v=1", "after"), Some(42));
+        assert_eq!(parse_query_u64("v=1", "after"), None);
     }
 }

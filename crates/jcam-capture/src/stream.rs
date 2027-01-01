@@ -202,13 +202,19 @@ pub struct RawStreamSubscriber {
 impl RawStreamSubscriber {
     /// Waits for the next packet newer than the previous one, or returns `None` when closed.
     pub fn next_packet(&mut self) -> Option<PacketSnapshot> {
+        let snap = self.next_after(self.last_seq)?;
+        self.last_seq = snap.seq;
+        Some(snap)
+    }
+
+    /// Waits until a packet with `seq > after_seq` arrives (or returns `None` when closed).
+    pub fn next_after(&self, after_seq: u64) -> Option<PacketSnapshot> {
         let (lock, cvar) = &*self.shared;
         let mut guard = lock.lock().ok()?;
         loop {
             if let Some(snap) = guard.latest.as_ref()
-                && snap.seq != self.last_seq
+                && snap.seq > after_seq
             {
-                self.last_seq = snap.seq;
                 return Some(snap.clone());
             }
             if guard.closed {

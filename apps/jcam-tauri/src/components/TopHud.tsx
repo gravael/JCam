@@ -3,7 +3,7 @@ import { ArrowsClockwiseIcon, CaretDownIcon, CheckIcon } from "@phosphor-icons/r
 import { AnimatePresence, motion } from "motion/react";
 import { useState } from "react";
 import { formatTimecode, type DeviceDto } from "../lib/types";
-import { CameraTypeIcon, cameraKindLabel, classifyCamera } from "./CameraIcon";
+import { CameraTypeIcon } from "./CameraIcon";
 import { Tip } from "./Tip";
 
 interface TopHudProps {
@@ -31,7 +31,6 @@ export function TopHud({
 
   const activeDevice =
     selectedDevice !== null ? (devices.find((d) => d.idx === selectedDevice) ?? null) : null;
-  const activeKind = classifyCamera(activeDevice?.name);
 
   return (
     <motion.header
@@ -41,48 +40,38 @@ export function TopHud({
       transition={{ duration: 0.22, ease: [0.2, 0, 0, 1] }}
       className="h-11 shrink-0 px-3.5 bg-[#0f1115] border-b border-[#1c1f27] grid grid-cols-[1fr_auto_1fr] items-center"
     >
-      {/* Left: icon-first camera chooser dropdown + animated rescan */}
+      {/* Left: minimal icon + camera name dropdown + rescan icon */}
       <div className="flex items-center gap-1 min-w-0">
         <DropdownMenu.Root>
-          <Tip label={activeDevice ? `${activeDevice.name} · ${cameraKindLabel(activeKind)}` : "No camera"} side="bottom">
-            <DropdownMenu.Trigger asChild>
-              <button
-                type="button"
-                className="h-8 max-w-[270px] px-2.5 rounded-lg flex items-center gap-2 text-[12.5px] font-medium text-[#eceef2] hover:bg-[#191d25] data-[state=open]:bg-[#1c2029] transition-colors outline-none cursor-pointer"
-              >
-                <CameraTypeIcon
-                  name={activeDevice?.name}
-                  size={16}
-                  active={activeDevice !== null}
-                  className={activeDevice ? "text-[#f5a623] shrink-0" : "text-[#5a6170] shrink-0"}
-                />
-                <span className="truncate">
-                  {activeDevice ? activeDevice.name : "No camera"}
-                </span>
-                {devices.length > 0 && (
-                  <CaretDownIcon size={12} className="shrink-0 text-[#7d8494]" />
-                )}
-              </button>
-            </DropdownMenu.Trigger>
-          </Tip>
+          <DropdownMenu.Trigger asChild>
+            <button
+              type="button"
+              className="h-8 max-w-[260px] px-2.5 rounded-lg flex items-center gap-2 text-[12.5px] font-medium text-[#eceef2] hover:bg-[#191d25] data-[state=open]:bg-[#1c2029] transition-colors outline-none cursor-pointer"
+            >
+              <CameraTypeIcon
+                name={activeDevice?.name}
+                size={16}
+                active={activeDevice !== null}
+                className={activeDevice ? "text-[#f5a623] shrink-0" : "text-[#5a6170] shrink-0"}
+              />
+              <span className="truncate">{activeDevice ? activeDevice.name : "No camera"}</span>
+              {devices.length > 0 && (
+                <CaretDownIcon size={12} className="shrink-0 text-[#7d8494]" />
+              )}
+            </button>
+          </DropdownMenu.Trigger>
 
           <DropdownMenu.Portal>
             <DropdownMenu.Content
               align="start"
               sideOffset={6}
-              className="z-50 min-w-[268px] p-1.5 rounded-xl bg-[#14171d] border border-[#252a35] shadow-[0_16px_40px_rgba(0,0,0,0.55)]"
+              className="z-50 min-w-[230px] p-1 rounded-xl bg-[#14171d] border border-[#252a35] shadow-[0_16px_40px_rgba(0,0,0,0.55)]"
             >
-              <div className="px-2.5 py-1 font-telemetry text-[10px] tracking-wider text-[#5a6170]">
-                CAMERAS
-              </div>
               {devices.length === 0 ? (
-                <div className="px-2.5 py-2 text-[12px] text-[#6d7484]">
-                  No capture devices found
-                </div>
+                <div className="px-2.5 py-2 text-[12px] text-[#6d7484]">No cameras</div>
               ) : (
                 devices.map((dev) => {
                   const isSelected = dev.idx === selectedDevice;
-                  const kind = classifyCamera(dev.name);
                   return (
                     <DropdownMenu.Item
                       key={dev.idx}
@@ -97,18 +86,13 @@ export function TopHud({
                     >
                       <CameraTypeIcon
                         name={dev.name}
-                        size={17}
+                        size={16}
                         active={isSelected}
                         className={isSelected ? "text-[#f5a623] shrink-0" : "text-[#7d8494] shrink-0"}
                       />
-                      <div className="min-w-0 flex-1">
-                        <div className="text-[12.5px] font-medium truncate">{dev.name}</div>
-                        <div className="font-telemetry text-[10px] text-[#6a7180]">
-                          {cameraKindLabel(kind)} · #{dev.idx}
-                        </div>
-                      </div>
+                      <span className="text-[12.5px] font-medium truncate flex-1">{dev.name}</span>
                       {isSelected && (
-                        <CheckIcon size={14} weight="bold" className="text-[#f5a623] shrink-0" />
+                        <CheckIcon size={13} weight="bold" className="text-[#f5a623] shrink-0" />
                       )}
                     </DropdownMenu.Item>
                   );
@@ -118,7 +102,7 @@ export function TopHud({
           </DropdownMenu.Portal>
         </DropdownMenu.Root>
 
-        <Tip label="Rescan cameras" side="bottom">
+        <Tip label="Rescan" side="bottom">
           <button
             type="button"
             onClick={() => {
@@ -138,7 +122,7 @@ export function TopHud({
         </Tip>
       </div>
 
-      {/* Center: hardware tally indicator strictly while recording */}
+      {/* Center: live tally timecode strictly while recording */}
       <div className="flex items-center justify-center">
         <AnimatePresence>
           {recordingSeconds !== null && (

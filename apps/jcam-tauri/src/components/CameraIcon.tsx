@@ -27,23 +27,6 @@ export function classifyCamera(name: string | null | undefined): CameraKind {
   return "webcam";
 }
 
-export function cameraKindLabel(kind: CameraKind): string {
-  switch (kind) {
-    case "integrated":
-      return "Built-in";
-    case "mobile":
-      return "Mobile";
-    case "virtual":
-      return "Virtual";
-    case "cinema":
-      return "Capture / Cinema";
-    case "webcam":
-      return "USB Webcam";
-    case "none":
-      return "Disconnected";
-  }
-}
-
 export function CameraTypeIcon({
   name,
   size = 16,

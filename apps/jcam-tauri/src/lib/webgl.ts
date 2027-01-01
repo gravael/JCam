@@ -175,6 +175,7 @@ export class WebGLCameraRenderer {
   private ovlTex: WebGLTexture;
   private vao: WebGLVertexArrayObject;
   private ovlAspect = 1.0;
+  private srcDims: [number, number] | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
     const gl = canvas.getContext("webgl2", {
@@ -261,11 +262,24 @@ export class WebGLCameraRenderer {
     this.ovlAspect = img.naturalWidth / Math.max(1, img.naturalHeight);
   }
 
-  render(img: HTMLImageElement, params: RenderParams): [number, number] | null {
-    const srcW = img.naturalWidth;
-    const srcH = img.naturalHeight;
+  renderSource(
+    source: TexImageSource,
+    srcW: number,
+    srcH: number,
+    params: RenderParams,
+  ): [number, number] | null {
     if (srcW <= 0 || srcH <= 0) return null;
+    const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.srcTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+    this.srcDims = [srcW, srcH];
+    return this.rerender(params);
+  }
 
+  rerender(params: RenderParams): [number, number] | null {
+    if (!this.srcDims) return null;
+    const [srcW, srcH] = this.srcDims;
     const [outW, outH] = cropDimensions(srcW, srcH, params.ratio);
     const gl = this.gl;
     const canvas = gl.canvas as HTMLCanvasElement;
@@ -280,7 +294,6 @@ export class WebGLCameraRenderer {
 
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.srcTex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
     gl.uniform1i(gl.getUniformLocation(this.program, "uSrcTex"), 0);
 
     gl.activeTexture(gl.TEXTURE1);

@@ -58,7 +58,7 @@ export function ControlDeck({
       animate={{ y: 0, opacity: 1 }}
       exit={{ y: 88, opacity: 0 }}
       transition={{ duration: 0.24, ease: [0.2, 0, 0, 1] }}
-      className="h-[98px] shrink-0 px-5 bg-[#0f1115] border-t border-[#1c1f27] grid grid-cols-[1fr_auto_1fr] items-center"
+      className="h-[106px] shrink-0 px-5 py-2 bg-[#0f1115] border-t border-[#1c1f27] grid grid-cols-[1fr_auto_1fr] items-center"
     >
       {/* Left: mobile-style latest capture gallery thumbnail */}
       <div className="flex items-center">
@@ -94,7 +94,7 @@ export function ControlDeck({
       </div>
 
       {/* Center: sliding mode underline + spring-morphed tactile shutter */}
-      <div className="flex flex-col items-center gap-2">
+      <div className="flex flex-col items-center gap-1.5">
         <div className="flex items-center gap-6">
           {(["photo", "video"] as const).map((candidate) => {
             const active = mode === candidate;
