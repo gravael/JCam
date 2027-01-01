@@ -1,0 +1,26 @@
+[package]
+name = "jcam-tauri"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "jcam_tauri_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+image.workspace = true
+jcam-capture.workspace = true
+jcam-core.workspace = true
+jcam-effects.workspace = true
+jcam-media.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri.workspace = true
+
+[lints]
+workspace = true

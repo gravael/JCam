@@ -1,0 +1,247 @@
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use image::codecs::jpeg::JpegEncoder;
+use jcam_capture::{PacketSnapshot, RawStreamSubscriber};
+
+/// Ephemeral loopback-only HTTP server delivering:
+/// - `GET /stream` — live MJPEG multipart stream (zero-copy when camera outputs MJPEG)
+/// - `GET /photo/<filename>` — saved capture images from `captures/`
+/// - `GET /overlay/<filename>` — custom transparent PNG overlays from `overlays/`
+pub struct LocalMediaServer {
+    base_url: String,
+    subscriber: Arc<Mutex<Option<RawStreamSubscriber>>>,
+}
+
+impl LocalMediaServer {
+    pub fn start(captures_dir: PathBuf, overlays_dir: PathBuf) -> std::io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let subscriber = Arc::new(Mutex::new(None));
+        let server_sub = Arc::clone(&subscriber);
+
+        thread::Builder::new()
+            .name("jcam-media-http".to_owned())
+            .spawn(move || {
+                for incoming in listener.incoming() {
+                    let Ok(stream) = incoming else { continue };
+                    let sub_ref = Arc::clone(&server_sub);
+                    let cap_dir = captures_dir.clone();
+                    let ovl_dir = overlays_dir.clone();
+                    let _ = thread::Builder::new()
+                        .name("jcam-http-conn".to_owned())
+                        .spawn(move || handle_client(stream, sub_ref, &cap_dir, &ovl_dir));
+                }
+            })?;
+
+        Ok(Self {
+            base_url: format!("http://127.0.0.1:{port}"),
+            subscriber,
+        })
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn set_subscriber(&self, sub: Option<RawStreamSubscriber>) {
+        if let Ok(mut guard) = self.subscriber.lock() {
+            *guard = sub;
+        }
+    }
+}
+
+fn handle_client(
+    mut stream: TcpStream,
+    subscriber: Arc<Mutex<Option<RawStreamSubscriber>>>,
+    captures_dir: &Path,
+    overlays_dir: &Path,
+) {
+    let mut reader = BufReader::new(match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    });
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).is_err() {
+        return;
+    }
+
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let raw_target = parts.next().unwrap_or("/");
+    if method != "GET" && method != "OPTIONS" {
+        let _ = write_status(&mut stream, "405 Method Not Allowed", b"");
+        return;
+    }
+    if method == "OPTIONS" {
+        let _ = stream.write_all(
+            b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\n\r\n",
+        );
+        return;
+    }
+
+    let path = raw_target.split('?').next().unwrap_or("/");
+    if path == "/stream" {
+        serve_mjpeg_stream(&mut stream, &subscriber);
+    } else if let Some(name) = path.strip_prefix("/photo/") {
+        serve_static_image(&mut stream, captures_dir, name);
+    } else if let Some(name) = path.strip_prefix("/overlay/") {
+        serve_static_image(&mut stream, overlays_dir, name);
+    } else {
+        let _ = write_status(&mut stream, "404 Not Found", b"not found");
+    }
+}
+
+fn serve_mjpeg_stream(
+    stream: &mut TcpStream,
+    subscriber_slot: &Arc<Mutex<Option<RawStreamSubscriber>>>,
+) {
+    let mut sub = match subscriber_slot.lock().ok().and_then(|g| g.clone()) {
+        Some(sub) => sub,
+        None => {
+            let _ = write_status(stream, "503 Service Unavailable", b"no active camera");
+            return;
+        }
+    };
+
+    let header = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: multipart/x-mixed-replace; boundary=jcamframe\r\n",
+        "Cache-Control: no-store, no-cache, must-revalidate\r\n",
+        "Access-Control-Allow-Origin: *\r\n",
+        "Connection: close\r\n\r\n",
+    );
+    if stream.write_all(header.as_bytes()).is_err() {
+        return;
+    }
+
+    while let Some(packet) = sub.next_packet() {
+        let Some(jpeg) = packet_to_jpeg(&packet) else {
+            continue;
+        };
+        let part_hdr = format!(
+            "--jcamframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+            jpeg.len()
+        );
+        if stream.write_all(part_hdr.as_bytes()).is_err()
+            || stream.write_all(&jpeg).is_err()
+            || stream.write_all(b"\r\n").is_err()
+            || stream.flush().is_err()
+        {
+            break;
+        }
+    }
+}
+
+fn packet_to_jpeg(packet: &PacketSnapshot) -> Option<Vec<u8>> {
+    if let Some(mjpeg) = packet.mjpeg.as_ref() {
+        return Some(mjpeg.clone());
+    }
+    let frame = packet.decode_rgba().ok()?;
+    let mut out = Vec::new();
+    let mut enc = JpegEncoder::new_with_quality(&mut out, 85);
+    // JpegEncoder expects RGB8; strip alpha quickly for non-MJPEG webcams.
+    let mut rgb = Vec::with_capacity((frame.width() * frame.height() * 3) as usize);
+    for px in frame.rgba().as_chunks::<4>().0 {
+        rgb.extend_from_slice(&px[0..3]);
+    }
+    enc.encode(
+        &rgb,
+        frame.width(),
+        frame.height(),
+        image::ExtendedColorType::Rgb8,
+    )
+    .ok()?;
+    Some(out)
+}
+
+fn serve_static_image(stream: &mut TcpStream, dir: &Path, encoded_name: &str) {
+    let name = percent_decode(encoded_name);
+    if !is_safe_filename(&name) {
+        let _ = write_status(stream, "400 Bad Request", b"invalid filename");
+        return;
+    }
+
+    let path = dir.join(&name);
+    let Ok(bytes) = fs::read(&path) else {
+        let _ = write_status(stream, "404 Not Found", b"not found");
+        return;
+    };
+
+    let content_type = if name.to_ascii_lowercase().ends_with(".png") {
+        "image/png"
+    } else if name.to_ascii_lowercase().ends_with(".jpg")
+        || name.to_ascii_lowercase().ends_with(".jpeg")
+    {
+        "image/jpeg"
+    } else {
+        "application/octet-stream"
+    };
+
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(&bytes);
+}
+
+fn write_status(stream: &mut TcpStream, status: &str, body: &[u8]) -> std::io::Result<()> {
+    let hdr = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(hdr.as_bytes())?;
+    stream.write_all(body)
+}
+
+pub fn is_safe_filename(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.contains('\0')
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_path_traversal_filenames() {
+        assert!(is_safe_filename("photo_12345.png"));
+        assert!(!is_safe_filename("../secret.png"));
+        assert!(!is_safe_filename("sub/photo.png"));
+        assert!(!is_safe_filename("sub\\photo.png"));
+        assert!(!is_safe_filename(""));
+    }
+
+    #[test]
+    fn percent_decodes_spaces_in_filenames() {
+        assert_eq!(percent_decode("my%20overlay%201.png"), "my overlay 1.png");
+    }
+}

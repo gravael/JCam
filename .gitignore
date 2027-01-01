@@ -1,5 +1,8 @@
 /target
 captures/
+apps/jcam-tauri/node_modules/
+apps/jcam-tauri/dist/
 *.mp4
 *.png
 *.jpg
+!apps/jcam-tauri/src-tauri/icons/*.png
