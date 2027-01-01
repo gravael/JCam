@@ -164,13 +164,25 @@ export interface RenderParams {
   seed: number;
 }
 
+interface UniformLocations {
+  srcTex: WebGLUniformLocation | null;
+  ovlTex: WebGLUniformLocation | null;
+  gradeA: WebGLUniformLocation | null;
+  gradeB: WebGLUniformLocation | null;
+  gradeC: WebGLUniformLocation | null;
+  cropUv: WebGLUniformLocation | null;
+  overlayA: WebGLUniformLocation | null;
+  overlayB: WebGLUniformLocation | null;
+}
+
 /**
  * Single-pass WebGL2 GPU camera renderer.
- * Uploads raw MJPEG <img> frames straight into VRAM and executes crop/grade/overlay at 60Hz.
+ * Uses cached uniform locations and `texSubImage2D` updates to avoid per-frame allocations.
  */
 export class WebGLCameraRenderer {
   private gl: WebGL2RenderingContext;
   private program: WebGLProgram;
+  private uniforms: UniformLocations;
   private srcTex: WebGLTexture;
   private ovlTex: WebGLTexture;
   private vao: WebGLVertexArrayObject;
@@ -189,10 +201,30 @@ export class WebGLCameraRenderer {
     }
     this.gl = gl;
     this.program = this.buildProgram(DEFAULT_FRAGMENT_SHADER);
+    this.uniforms = this.lookupUniforms(this.program);
     this.vao = gl.createVertexArray();
     this.srcTex = this.createTexture();
     this.ovlTex = this.createTexture();
     this.clearOverlayTexture();
+
+    gl.useProgram(this.program);
+    gl.bindVertexArray(this.vao);
+    gl.uniform1i(this.uniforms.srcTex, 0);
+    gl.uniform1i(this.uniforms.ovlTex, 1);
+  }
+
+  private lookupUniforms(program: WebGLProgram): UniformLocations {
+    const gl = this.gl;
+    return {
+      srcTex: gl.getUniformLocation(program, "uSrcTex"),
+      ovlTex: gl.getUniformLocation(program, "uOvlTex"),
+      gradeA: gl.getUniformLocation(program, "uGradeA"),
+      gradeB: gl.getUniformLocation(program, "uGradeB"),
+      gradeC: gl.getUniformLocation(program, "uGradeC"),
+      cropUv: gl.getUniformLocation(program, "uCropUv"),
+      overlayA: gl.getUniformLocation(program, "uOverlayA"),
+      overlayB: gl.getUniformLocation(program, "uOverlayB"),
+    };
   }
 
   private createTexture(): WebGLTexture {
@@ -272,8 +304,14 @@ export class WebGLCameraRenderer {
     const gl = this.gl;
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.srcTex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
-    this.srcDims = [srcW, srcH];
+    const sameDims = this.srcDims !== null && this.srcDims[0] === srcW && this.srcDims[1] === srcH;
+    if (sameDims) {
+      // Reuse existing GPU texture storage — avoids driver reallocation every frame.
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, source);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+      this.srcDims = [srcW, srcH];
+    }
     return this.rerender(params);
   }
 
@@ -294,11 +332,8 @@ export class WebGLCameraRenderer {
 
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.srcTex);
-    gl.uniform1i(gl.getUniformLocation(this.program, "uSrcTex"), 0);
-
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, this.ovlTex);
-    gl.uniform1i(gl.getUniformLocation(this.program, "uOvlTex"), 1);
 
     const c = params.color;
     const expGain = Math.pow(2, Math.max(-2, Math.min(2, c.exposure)));
@@ -306,22 +341,16 @@ export class WebGLCameraRenderer {
     const satK = Math.max(0, 1 + c.saturation);
     const fadeLift = Math.max(0, Math.min(1, c.fade)) * 0.16;
 
+    gl.uniform4f(this.uniforms.gradeA, expGain, contrastK, satK, fadeLift);
     gl.uniform4f(
-      gl.getUniformLocation(this.program, "uGradeA"),
-      expGain,
-      contrastK,
-      satK,
-      fadeLift,
-    );
-    gl.uniform4f(
-      gl.getUniformLocation(this.program, "uGradeB"),
+      this.uniforms.gradeB,
       1 + c.temperature * 0.18,
       1 - c.tint * 0.14,
       1 - c.temperature * 0.18,
       Math.max(0, Math.min(1, c.vignette)),
     );
     gl.uniform4f(
-      gl.getUniformLocation(this.program, "uGradeC"),
+      this.uniforms.gradeC,
       Math.max(0, Math.min(1, c.grain)) * 0.14,
       params.seed % 4096,
       outW,
@@ -330,13 +359,7 @@ export class WebGLCameraRenderer {
 
     const uSize = outW / srcW;
     const vSize = outH / srcH;
-    gl.uniform4f(
-      gl.getUniformLocation(this.program, "uCropUv"),
-      (1 - uSize) * 0.5,
-      (1 - vSize) * 0.5,
-      uSize,
-      vSize,
-    );
+    gl.uniform4f(this.uniforms.cropUv, (1 - uSize) * 0.5, (1 - vSize) * 0.5, uSize, vSize);
 
     const ovl = params.overlay;
     const mode =
@@ -349,20 +372,8 @@ export class WebGLCameraRenderer {
           : ovl.kind === "cinema"
             ? 3
             : 4;
-    gl.uniform4f(
-      gl.getUniformLocation(this.program, "uOverlayA"),
-      mode,
-      ovl.opacity,
-      ovl.scale,
-      this.ovlAspect,
-    );
-    gl.uniform4f(
-      gl.getUniformLocation(this.program, "uOverlayB"),
-      ovl.offsetX,
-      ovl.offsetY,
-      params.mirror ? 1 : 0,
-      0,
-    );
+    gl.uniform4f(this.uniforms.overlayA, mode, ovl.opacity, ovl.scale, this.ovlAspect);
+    gl.uniform4f(this.uniforms.overlayB, ovl.offsetX, ovl.offsetY, params.mirror ? 1 : 0, 0);
 
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     return [outW, outH];

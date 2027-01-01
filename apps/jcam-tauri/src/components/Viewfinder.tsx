@@ -135,7 +135,7 @@ export function Viewfinder({
     };
   }, [baseUrl, overlayState.kind, overlayState.value]);
 
-  // Keep-alive HTTP/1.1 `/frame?after=<seq>` loop + off-thread createImageBitmap -> WebGL2.
+  // Pipelined binary `/frames` stream with latest-frame-wins drop queue -> createImageBitmap -> WebGL2.
   useEffect(() => {
     if (!streamUrl || !baseUrl) {
       setHasSignal(false);
@@ -145,33 +145,20 @@ export function Viewfinder({
     setHasSignal(false);
     const controller = new AbortController();
     let cancelled = false;
-    let lastSeq = 0;
     let frameCount = 0;
     let windowStart = performance.now();
     let lastDims: [number, number] | null = null;
+    let pendingJpeg: Uint8Array<ArrayBuffer> | null = null;
+    let decoding = false;
 
-    const pump = async () => {
-      while (!cancelled) {
-        try {
-          const res = await fetch(`${baseUrl}/frame?after=${lastSeq}`, {
-            signal: controller.signal,
-            cache: "no-store",
-          });
-          if (!res.ok) {
-            await new Promise((r) => setTimeout(r, 180));
-            continue;
-          }
-
-          const seqHdr = res.headers.get("X-Frame-Seq");
-          if (seqHdr) {
-            const parsed = Number.parseInt(seqHdr, 10);
-            if (Number.isFinite(parsed)) lastSeq = parsed;
-          }
-
-          const blob = await res.blob();
-          if (cancelled) return;
-
-          const bitmap = await createImageBitmap(blob);
+    const drainDecode = async () => {
+      if (decoding) return;
+      decoding = true;
+      try {
+        while (!cancelled && pendingJpeg !== null) {
+          const jpeg = pendingJpeg;
+          pendingJpeg = null;
+          const bitmap = await createImageBitmap(new Blob([jpeg], { type: "image/jpeg" }));
           if (cancelled) {
             bitmap.close();
             return;
@@ -204,6 +191,75 @@ export function Viewfinder({
               windowStart = now;
             }
           }
+        }
+      } catch {
+        // Ignore transient decode errors on reconnect.
+      } finally {
+        decoding = false;
+      }
+    };
+
+    const enqueueFrame = (bytes: Uint8Array<ArrayBuffer>) => {
+      // Latest-frame-wins: overwrite any unstarted frame so latency stays <= 1 frame.
+      pendingJpeg = bytes;
+      void drainDecode();
+    };
+
+    const pumpBinaryStream = async () => {
+      while (!cancelled) {
+        try {
+          const res = await fetch(`${baseUrl}/frames`, {
+            signal: controller.signal,
+            cache: "no-store",
+          });
+          if (!res.ok || !res.body) {
+            await new Promise((r) => setTimeout(r, 200));
+            continue;
+          }
+
+          const reader = res.body.getReader();
+          let buf = new Uint8Array(new ArrayBuffer(256 * 1024));
+          let filled = 0;
+
+          while (!cancelled) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            if (!value || value.byteLength === 0) continue;
+
+            if (filled + value.byteLength > buf.byteLength) {
+              let nextCap = buf.byteLength;
+              while (nextCap < filled + value.byteLength) nextCap *= 2;
+              const grown = new Uint8Array(new ArrayBuffer(nextCap));
+              grown.set(buf.subarray(0, filled));
+              buf = grown;
+            }
+            buf.set(value, filled);
+            filled += value.byteLength;
+
+            let offset = 0;
+            while (filled - offset >= 4) {
+              const frameLen =
+                ((buf[offset] << 24) |
+                  (buf[offset + 1] << 16) |
+                  (buf[offset + 2] << 8) |
+                  buf[offset + 3]) >>>
+                0;
+              if (frameLen === 0 || frameLen > 16 * 1024 * 1024) {
+                offset = filled;
+                break;
+              }
+              if (filled - offset < 4 + frameLen) break;
+              const copy = new Uint8Array(new ArrayBuffer(frameLen));
+              copy.set(buf.subarray(offset + 4, offset + 4 + frameLen));
+              offset += 4 + frameLen;
+              enqueueFrame(copy);
+            }
+
+            if (offset > 0) {
+              buf.copyWithin(0, offset, filled);
+              filled -= offset;
+            }
+          }
         } catch {
           if (cancelled) return;
           await new Promise((r) => setTimeout(r, 200));
@@ -211,7 +267,7 @@ export function Viewfinder({
       }
     };
 
-    void pump();
+    void pumpBinaryStream();
     return () => {
       cancelled = true;
       controller.abort();

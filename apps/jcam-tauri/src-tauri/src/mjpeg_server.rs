@@ -126,7 +126,10 @@ fn handle_client(
             .split_once('?')
             .map_or((raw_target, ""), |(p, q)| (p, q));
 
-        if path == "/frame" {
+        if path == "/frames" {
+            serve_binary_frames(&mut stream, &subscriber);
+            return;
+        } else if path == "/frame" {
             let after_seq = parse_query_u64(query, "after").unwrap_or(0);
             let ok = serve_single_frame(&mut stream, &subscriber, after_seq, close_requested);
             if !ok || close_requested {
@@ -186,6 +189,45 @@ fn serve_single_frame(
     stream.write_all(header.as_bytes()).is_ok()
         && stream.write_all(&jpeg).is_ok()
         && stream.flush().is_ok()
+}
+
+fn serve_binary_frames(
+    stream: &mut TcpStream,
+    subscriber_slot: &Arc<Mutex<Option<RawStreamSubscriber>>>,
+) {
+    let mut sub = match subscriber_slot.lock().ok().and_then(|g| g.clone()) {
+        Some(sub) => sub,
+        None => {
+            let _ = write_status(stream, "503 Service Unavailable", b"no active camera", true);
+            return;
+        }
+    };
+
+    let header = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: application/octet-stream\r\n",
+        "Cache-Control: no-store\r\n",
+        "Access-Control-Allow-Origin: *\r\n",
+        "Connection: close\r\n\r\n",
+    );
+    if stream.write_all(header.as_bytes()).is_err() {
+        return;
+    }
+
+    while let Some(packet) = sub.next_packet() {
+        let Some(jpeg) = packet_to_jpeg(&packet) else {
+            continue;
+        };
+        let Ok(len) = u32::try_from(jpeg.len()) else {
+            continue;
+        };
+        if stream.write_all(&len.to_be_bytes()).is_err()
+            || stream.write_all(&jpeg).is_err()
+            || stream.flush().is_err()
+        {
+            break;
+        }
+    }
 }
 
 fn serve_mjpeg_stream(
