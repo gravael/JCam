@@ -16,6 +16,7 @@ use jcam_media::{
     save_photo,
 };
 
+use crate::gpu::GpuProcessor;
 use crate::ui::control_deck::{self, ControlDeckState};
 use crate::ui::gallery::{self, GalleryEntry, GalleryState};
 use crate::ui::studio::{self, StudioState, StudioTab};
@@ -34,12 +35,14 @@ struct LoadedPreview {
 
 pub struct JCamApp {
     ctx: egui::Context,
+    gpu: Option<GpuProcessor>,
     devices: Vec<CameraDevice>,
     selected_device: Option<usize>,
     stream: Option<CaptureStream>,
     pipeline: FramePipeline,
+    // CPU fallback frame & texture used only when wgpu render state is unavailable or custom CPU effects run.
     latest_frame: Option<Frame>,
-    texture: Option<egui::TextureHandle>,
+    cpu_texture: Option<egui::TextureHandle>,
     frame_counter: u32,
 
     // Gallery
@@ -80,17 +83,19 @@ pub struct JCamApp {
 }
 
 impl JCamApp {
-    pub fn new(ctx: &egui::Context) -> Self {
-        theme::apply_cinema_theme(ctx);
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::apply_cinema_theme(&cc.egui_ctx);
+        let gpu = cc.wgpu_render_state.clone().map(GpuProcessor::new);
 
         let mut app = Self {
-            ctx: ctx.clone(),
+            ctx: cc.egui_ctx.clone(),
+            gpu,
             devices: Vec::new(),
             selected_device: None,
             stream: None,
             pipeline: FramePipeline::new(),
             latest_frame: None,
-            texture: None,
+            cpu_texture: None,
             frame_counter: 0,
             gallery_open: false,
             gallery_items: Vec::new(),
@@ -138,6 +143,27 @@ impl JCamApp {
 
     fn reload_overlay_assets(&mut self) {
         self.overlay_assets = list_overlay_assets(&self.overlays_dir);
+    }
+
+    fn sync_gpu_overlay(&mut self) {
+        if let Some(gpu) = self.gpu.as_mut()
+            && let Err(err) = gpu.sync_overlay(&self.overlay_layer.config().source)
+        {
+            self.toast = Some(Toast::error(format!("GPU overlay error: {err}")));
+        }
+    }
+
+    fn rerender_gpu_preview(&mut self) {
+        if let Some(gpu) = self.gpu.as_mut()
+            && self.pipeline.is_empty()
+        {
+            gpu.render_current(
+                self.aspect_ratio,
+                &self.color_params,
+                self.overlay_layer.config(),
+                self.frame_counter,
+            );
+        }
     }
 
     fn scan_gallery(&mut self) {
@@ -262,7 +288,10 @@ impl JCamApp {
         self.stop_recording();
         self.stream = None;
         self.latest_frame = None;
-        self.texture = None;
+        self.cpu_texture = None;
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.clear_frame();
+        }
 
         match list_devices() {
             Ok(devices) if devices.is_empty() => {
@@ -287,7 +316,10 @@ impl JCamApp {
         self.stop_recording();
         self.stream = None;
         self.latest_frame = None;
-        self.texture = None;
+        self.cpu_texture = None;
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.clear_frame();
+        }
         self.selected_device = Some(idx);
         self.measured_fps = 0.0;
         self.fps_frame_count = 0;
@@ -319,13 +351,7 @@ impl JCamApp {
         };
 
         if let Some(frame) = stream.poll_frame() {
-            let mut frame = frame.crop_aspect(self.aspect_ratio);
             self.frame_counter = self.frame_counter.wrapping_add(1);
-            self.color_params
-                .apply_with_seed(&mut frame, self.frame_counter);
-            self.overlay_layer.composite(&mut frame);
-            self.pipeline.process(&mut frame);
-
             self.fps_frame_count += 1;
             let elapsed = self.fps_window_start.elapsed().as_secs_f32();
             if elapsed >= 1.0 {
@@ -333,6 +359,38 @@ impl JCamApp {
                 self.fps_frame_count = 0;
                 self.fps_window_start = Instant::now();
             }
+
+            if let Some(gpu) = self.gpu.as_mut()
+                && self.pipeline.is_empty()
+            {
+                gpu.upload_and_render(
+                    &frame,
+                    self.aspect_ratio,
+                    &self.color_params,
+                    self.overlay_layer.config(),
+                    self.frame_counter,
+                );
+                // Hand the decoded buffer straight back to the capture thread (0 allocations/frame).
+                stream.recycle_frame(frame);
+
+                if self.recorder.is_some()
+                    && let Some(rendered) = gpu.readback_frame()
+                    && let Some(recorder) = self.recorder.as_mut()
+                    && let Err(err) = recorder.write_frame(&rendered)
+                {
+                    self.toast = Some(Toast::error(format!("Recording error: {err}")));
+                    self.recorder = None;
+                    self.recording_started_at = None;
+                }
+                return;
+            }
+
+            // CPU fallback path when wgpu is unavailable or custom CPU FramePipeline effects are loaded.
+            let mut frame = frame.crop_aspect(self.aspect_ratio);
+            self.color_params
+                .apply_with_seed(&mut frame, self.frame_counter);
+            self.overlay_layer.composite(&mut frame);
+            self.pipeline.process(&mut frame);
 
             if let Some(recorder) = self.recorder.as_mut()
                 && let Err(err) = recorder.write_frame(&frame)
@@ -343,10 +401,10 @@ impl JCamApp {
             }
 
             let image = frame_to_color_image(&frame);
-            match self.texture.as_mut() {
+            match self.cpu_texture.as_mut() {
                 Some(tex) => tex.set(image, egui::TextureOptions::LINEAR),
                 None => {
-                    self.texture = Some(self.ctx.load_texture(
+                    self.cpu_texture = Some(self.ctx.load_texture(
                         "jcam-viewfinder",
                         image,
                         egui::TextureOptions::LINEAR,
@@ -362,6 +420,37 @@ impl JCamApp {
         } else if let Some(err) = stream.last_error() {
             self.empty_message = format!("Capture error: {err}");
         }
+    }
+
+    fn current_viewfinder_frame(&self) -> Option<(egui::TextureId, egui::Vec2)> {
+        if let Some(gpu) = self.gpu.as_ref()
+            && self.pipeline.is_empty()
+            && let Some((id, (w, h))) = gpu.output()
+        {
+            return Some((id, egui::vec2(w as f32, h as f32)));
+        }
+        self.cpu_texture
+            .as_ref()
+            .map(|tex| (tex.id(), tex.resolution_vec2()))
+    }
+
+    fn current_output_dims(&self) -> Option<(u32, u32)> {
+        if let Some(gpu) = self.gpu.as_ref()
+            && self.pipeline.is_empty()
+            && let Some((_, dims)) = gpu.output()
+        {
+            return Some(dims);
+        }
+        self.latest_frame.as_ref().map(|f| (f.width(), f.height()))
+    }
+
+    fn capture_current_frame(&mut self) -> Option<Frame> {
+        if let Some(gpu) = self.gpu.as_mut()
+            && self.pipeline.is_empty()
+        {
+            return gpu.readback_frame();
+        }
+        self.latest_frame.clone()
     }
 
     fn handle_shortcuts(&mut self) {
@@ -417,6 +506,7 @@ impl JCamApp {
         }
         if r_key && self.recorder.is_none() {
             self.aspect_ratio = self.aspect_ratio.next();
+            self.rerender_gpu_preview();
         }
         if g_key {
             self.guide = self.guide.next();
@@ -446,16 +536,16 @@ impl JCamApp {
     }
 
     fn take_photo(&mut self) {
-        let Some(frame) = self.latest_frame.as_ref() else {
+        let Some(frame) = self.capture_current_frame() else {
             self.toast = Some(Toast::error("No camera frame available yet"));
             return;
         };
 
         let path = capture_path(&self.output_dir, "photo", "png");
-        match save_photo(frame, &path) {
+        match save_photo(&frame, &path) {
             Ok(()) => {
                 self.shutter_flash_at = Some(Instant::now());
-                let thumb = frame_thumbnail(frame, THUMB_MAX_DIM).ok().map(|t| {
+                let thumb = frame_thumbnail(&frame, THUMB_MAX_DIM).ok().map(|t| {
                     self.ctx.load_texture(
                         format!("jcam-thumb-{}", path.display()),
                         frame_to_color_image(&t),
@@ -484,7 +574,7 @@ impl JCamApp {
             return;
         }
 
-        let Some(frame) = self.latest_frame.as_ref() else {
+        let Some((width, height)) = self.current_output_dims() else {
             self.toast = Some(Toast::error("No camera frame available yet"));
             return;
         };
@@ -492,7 +582,7 @@ impl JCamApp {
         let fps = self.stream.as_ref().map_or(30, CaptureStream::nominal_fps);
         let path = capture_path(&self.output_dir, "video", "mp4");
 
-        match VideoRecorder::start(path.clone(), frame.width(), frame.height(), fps) {
+        match VideoRecorder::start(path.clone(), width, height, fps) {
             Ok(recorder) => {
                 self.recorder = Some(recorder);
                 self.recording_started_at = Some(Instant::now());
@@ -598,7 +688,8 @@ impl eframe::App for JCamApp {
             return;
         }
 
-        let resolution = self.latest_frame.as_ref().map(|f| (f.width(), f.height()));
+        let resolution = self.current_output_dims();
+        let has_frame = resolution.is_some();
         let recording_elapsed = self.recording_started_at.map(|t| t.elapsed());
         let fx_count = self.active_effects_count();
 
@@ -627,7 +718,7 @@ impl eframe::App for JCamApp {
                 &ControlDeckState {
                     mode: self.mode,
                     is_recording: self.recorder.is_some(),
-                    has_frame: self.latest_frame.is_some(),
+                    has_frame,
                     aspect_ratio: self.aspect_ratio,
                     mirror_preview: self.mirror_preview,
                     guide: self.guide,
@@ -643,6 +734,7 @@ impl eframe::App for JCamApp {
             }
             if deck_actions.cycle_aspect_ratio && self.recorder.is_none() {
                 self.aspect_ratio = self.aspect_ratio.next();
+                self.rerender_gpu_preview();
             }
             if deck_actions.trigger_shutter {
                 self.trigger_shutter();
@@ -665,6 +757,7 @@ impl eframe::App for JCamApp {
 
             if self.studio_open {
                 let before_params = self.color_params.clone();
+                let before_overlay = self.overlay_layer.config().clone();
                 let studio_actions = studio::show(
                     ui,
                     &mut StudioState {
@@ -680,9 +773,14 @@ impl eframe::App for JCamApp {
                     },
                 );
 
+                let mut gpu_dirty = false;
                 if self.color_params != before_params {
                     self.active_color_name = "Custom".to_owned();
                     self.active_custom_path = None;
+                    gpu_dirty = true;
+                }
+                if *self.overlay_layer.config() != before_overlay {
+                    gpu_dirty = true;
                 }
                 if studio_actions.close {
                     self.studio_open = false;
@@ -693,11 +791,13 @@ impl eframe::App for JCamApp {
                     self.color_params = preset.params;
                     self.active_color_name = preset.name;
                     self.active_custom_path = preset.path;
+                    gpu_dirty = true;
                 }
                 if studio_actions.reset_color {
                     self.color_params = ColorParams::default();
                     self.active_color_name = "None".to_owned();
                     self.active_custom_path = None;
+                    gpu_dirty = true;
                 }
                 if studio_actions.save_color_preset {
                     let name = self.filter_name_draft.trim().to_owned();
@@ -724,6 +824,7 @@ impl eframe::App for JCamApp {
                             self.color_params = ColorParams::default();
                             self.active_color_name = "None".to_owned();
                             self.active_custom_path = None;
+                            gpu_dirty = true;
                             self.toast = Some(Toast::info("Deleted custom filter"));
                         }
                         Err(err) => {
@@ -731,16 +832,22 @@ impl eframe::App for JCamApp {
                         }
                     }
                 }
-                if let Some(source) = studio_actions.select_overlay_source
-                    && let Err(err) = self.overlay_layer.set_source(source)
-                {
-                    self.toast = Some(Toast::error(format!("Overlay error: {err}")));
+                if let Some(source) = studio_actions.select_overlay_source {
+                    if let Err(err) = self.overlay_layer.set_source(source) {
+                        self.toast = Some(Toast::error(format!("Overlay error: {err}")));
+                    } else {
+                        self.sync_gpu_overlay();
+                        gpu_dirty = true;
+                    }
                 }
                 if let Some(path) = studio_actions.load_overlay_asset {
                     match load_overlay_preset(&path)
                         .and_then(|cfg| self.overlay_layer.set_config(cfg))
                     {
-                        Ok(()) => {}
+                        Ok(()) => {
+                            self.sync_gpu_overlay();
+                            gpu_dirty = true;
+                        }
                         Err(err) => {
                             self.toast = Some(Toast::error(format!("Overlay load failed: {err}")));
                         }
@@ -773,13 +880,17 @@ impl eframe::App for JCamApp {
                     let dir = self.overlays_dir.clone();
                     self.open_dir(&dir);
                 }
+                if gpu_dirty {
+                    self.rerender_gpu_preview();
+                }
             }
         }
 
+        let vf_frame = self.current_viewfinder_frame();
         let vf_actions = viewfinder::show(
             ui,
             &ViewfinderState {
-                texture: self.texture.as_ref(),
+                frame: vf_frame,
                 mirror_preview: self.mirror_preview,
                 guide: self.guide,
                 clean_hud: self.clean_hud,

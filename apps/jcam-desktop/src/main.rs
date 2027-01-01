@@ -1,4 +1,5 @@
 mod app;
+mod gpu;
 mod ui;
 
 use app::JCamApp;
@@ -16,6 +17,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "JCam",
         options,
-        Box::new(|cc| Ok(Box::new(JCamApp::new(&cc.egui_ctx)))),
+        Box::new(|cc| Ok(Box::new(JCamApp::new(cc)))),
     )
 }

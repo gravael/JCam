@@ -149,7 +149,7 @@ mod tests {
                 viewfinder::show(
                     ui,
                     &viewfinder::ViewfinderState {
-                        texture: None,
+                        frame: None,
                         mirror_preview: false,
                         guide: GuideOverlay::RuleOfThirds,
                         clean_hud: false,

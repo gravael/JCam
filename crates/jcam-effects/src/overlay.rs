@@ -233,6 +233,18 @@ pub fn png_overlay_source(path: &Path) -> OverlaySource {
     OverlaySource::Png(path.to_path_buf())
 }
 
+/// Decodes an overlay PNG from disk into a validated RGBA `Frame` for GPU upload.
+pub fn load_overlay_rgba(path: &Path) -> Result<Frame, EffectsError> {
+    let img = image::open(path)?.to_rgba8();
+    let (w, h) = img.dimensions();
+    Frame::new(w, h, img.into_raw()).map_err(|_| {
+        EffectsError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid decoded overlay dimensions",
+        ))
+    })
+}
+
 fn alpha_blend_rgba(
     dst: &mut Frame,
     src: &[u8],

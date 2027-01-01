@@ -18,6 +18,8 @@ JCam/
         └── src/
             ├── main.rs        # Window setup and launch
             ├── app.rs         # App state, capture actions, gallery state, shortcuts
+            ├── gpu.rs         # Single-pass wgpu crop/grade/overlay pipeline & readback
+            ├── shaders/       # WGSL fragment shaders (extensible for custom shader filters)
             └── ui/
                 ├── mod.rs          # CaptureMode, GuideOverlay, Toast, timecode & layout tests
                 ├── theme.rs        # Optical matte palette & egui Visuals

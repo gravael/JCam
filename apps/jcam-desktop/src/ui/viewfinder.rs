@@ -9,7 +9,7 @@ use super::widgets;
 use super::{GuideOverlay, Toast};
 
 pub struct ViewfinderState<'a> {
-    pub texture: Option<&'a egui::TextureHandle>,
+    pub frame: Option<(egui::TextureId, Vec2)>,
     pub mirror_preview: bool,
     pub guide: GuideOverlay,
     pub clean_hud: bool,
@@ -36,8 +36,7 @@ pub fn show(ui: &mut egui::Ui, state: &ViewfinderState<'_>) -> ViewfinderActions
     egui::CentralPanel::default().frame(frame).show(ui, |ui| {
         let avail_rect = ui.available_rect_before_wrap();
 
-        if let Some(tex) = state.texture {
-            let tex_size = tex.resolution_vec2();
+        if let Some((tex_id, tex_size)) = state.frame {
             let scale = (avail_rect.width() / tex_size.x)
                 .min(avail_rect.height() / tex_size.y)
                 .max(0.01);
@@ -51,7 +50,7 @@ pub fn show(ui: &mut egui::Ui, state: &ViewfinderState<'_>) -> ViewfinderActions
             };
 
             let painter = ui.painter();
-            painter.image(tex.id(), img_rect, uv, Color32::WHITE);
+            painter.image(tex_id, img_rect, uv, Color32::WHITE);
 
             draw_guide_overlay(painter, img_rect, state.guide);
 
