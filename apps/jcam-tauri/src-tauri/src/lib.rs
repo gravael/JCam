@@ -10,8 +10,9 @@ use jcam_capture::{CameraDevice, PacketSnapshot, RawCaptureStream, list_devices}
 use jcam_core::AspectRatio;
 use jcam_effects::{
     BuiltinOverlay, ColorParams, ColorPreset, OverlayConfig, OverlayFit, OverlayLayer,
-    OverlaySource, builtin_color_presets, delete_color_preset, list_color_presets,
-    list_overlay_assets, load_overlay_preset, save_color_preset, save_overlay_preset,
+    OverlaySource, builtin_color_presets, delete_color_preset, delete_lens_preset,
+    list_color_presets, list_lens_presets, list_overlay_assets, load_overlay_preset,
+    save_color_preset, save_lens_preset, save_overlay_preset,
 };
 use jcam_media::{VideoRecorder, capture_path, list_photos, save_photo};
 use mjpeg_server::{LocalMediaServer, is_safe_filename};
@@ -44,6 +45,14 @@ pub struct OverlayAssetDto {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LensPresetDto {
+    pub name: String,
+    pub script: String,
+    pub file_name: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PhotoDto {
     pub file_name: String,
     pub url: String,
@@ -72,6 +81,7 @@ pub struct BootstrapDto {
     pub aspect_ratio: String,
     pub color_presets: Vec<ColorPresetDto>,
     pub overlay_assets: Vec<OverlayAssetDto>,
+    pub lens_presets: Vec<LensPresetDto>,
     pub photos: Vec<PhotoDto>,
     pub is_recording: bool,
 }
@@ -120,6 +130,7 @@ struct BackendState {
     captures_dir: PathBuf,
     filters_dir: PathBuf,
     overlays_dir: PathBuf,
+    lenses_dir: PathBuf,
     devices: Vec<CameraDevice>,
     selected_device: Option<usize>,
     stream: Option<RawCaptureStream>,
@@ -133,6 +144,7 @@ impl BackendState {
         let captures_dir = root.join("captures");
         let filters_dir = root.join("filters");
         let overlays_dir = root.join("overlays");
+        let lenses_dir = root.join("lenses");
         let server = LocalMediaServer::start(captures_dir.clone(), overlays_dir.clone())
             .map_err(|e| format!("failed to start local media server: {e}"))?;
 
@@ -141,6 +153,7 @@ impl BackendState {
             captures_dir,
             filters_dir,
             overlays_dir,
+            lenses_dir,
             devices: Vec::new(),
             selected_device: None,
             stream: None,
@@ -234,6 +247,20 @@ impl BackendState {
             .collect()
     }
 
+    fn lens_preset_dtos(&self) -> Vec<LensPresetDto> {
+        list_lens_presets(&self.lenses_dir)
+            .into_iter()
+            .filter_map(|p| {
+                let file_name = file_name_only(p.path.as_deref()?);
+                Some(LensPresetDto {
+                    name: p.name,
+                    script: p.script,
+                    file_name,
+                })
+            })
+            .collect()
+    }
+
     fn photo_dtos(&self) -> Vec<PhotoDto> {
         let base = self.server.base_url();
         list_photos(&self.captures_dir)
@@ -284,6 +311,7 @@ fn get_bootstrap(state: State<'_, ManagedBackend>) -> Result<BootstrapDto, Strin
         aspect_ratio: pipe.aspect_ratio.label().to_owned(),
         color_presets: backend.color_preset_dtos(),
         overlay_assets: backend.overlay_asset_dtos(),
+        lens_presets: backend.lens_preset_dtos(),
         photos: backend.photo_dtos(),
         is_recording: backend.recording.is_some(),
     })
@@ -394,6 +422,58 @@ fn take_photo(state: State<'_, ManagedBackend>) -> Result<PhotoDto, String> {
     let file_name = file_name_only(&path);
     let url = format!("{}/photo/{file_name}", backend.server.base_url());
     Ok(PhotoDto { file_name, url })
+}
+
+/// Saves PNG bytes already rendered by the frontend WebGL2 + Face AR canvas.
+#[tauri::command]
+fn save_rendered_photo(
+    state: State<'_, ManagedBackend>,
+    png_bytes: Vec<u8>,
+) -> Result<PhotoDto, String> {
+    if png_bytes.len() < 8 || &png_bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return Err("invalid PNG payload".to_owned());
+    }
+    let backend = state
+        .0
+        .lock()
+        .map_err(|_| "state lock poisoned".to_owned())?;
+    fs::create_dir_all(&backend.captures_dir).map_err(|e| e.to_string())?;
+    let path = capture_path(&backend.captures_dir, "photo", "png");
+    fs::write(&path, &png_bytes).map_err(|e| e.to_string())?;
+    let file_name = file_name_only(&path);
+    let url = format!("{}/photo/{file_name}", backend.server.base_url());
+    Ok(PhotoDto { file_name, url })
+}
+
+#[tauri::command]
+fn save_lens_preset_cmd(
+    state: State<'_, ManagedBackend>,
+    name: String,
+    script: String,
+) -> Result<Vec<LensPresetDto>, String> {
+    let backend = state
+        .0
+        .lock()
+        .map_err(|_| "state lock poisoned".to_owned())?;
+    save_lens_preset(&backend.lenses_dir, &name, &script).map_err(|e| e.to_string())?;
+    Ok(backend.lens_preset_dtos())
+}
+
+#[tauri::command]
+fn delete_lens_preset_cmd(
+    state: State<'_, ManagedBackend>,
+    file_name: String,
+) -> Result<Vec<LensPresetDto>, String> {
+    if !is_safe_filename(&file_name) {
+        return Err("invalid filename".to_owned());
+    }
+    let backend = state
+        .0
+        .lock()
+        .map_err(|_| "state lock poisoned".to_owned())?;
+    let path = backend.lenses_dir.join(&file_name);
+    delete_lens_preset(&path).map_err(|e| e.to_string())?;
+    Ok(backend.lens_preset_dtos())
 }
 
 #[tauri::command]
@@ -596,6 +676,7 @@ fn open_folder(state: State<'_, ManagedBackend>, kind: String) -> Result<(), Str
         "captures" => &backend.captures_dir,
         "overlays" => &backend.overlays_dir,
         "filters" => &backend.filters_dir,
+        "lenses" => &backend.lenses_dir,
         _ => return Err("unknown folder kind".to_owned()),
     };
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -711,6 +792,9 @@ pub fn run() {
             set_color_params,
             set_overlay_state,
             take_photo,
+            save_rendered_photo,
+            save_lens_preset_cmd,
+            delete_lens_preset_cmd,
             start_recording,
             stop_recording,
             save_filter_preset,
