@@ -126,9 +126,10 @@ struct BackendState {
 
 impl BackendState {
     fn new() -> Result<Self, String> {
-        let captures_dir = PathBuf::from("captures");
-        let filters_dir = PathBuf::from("filters");
-        let overlays_dir = PathBuf::from("overlays");
+        let root = resolve_data_root();
+        let captures_dir = root.join("captures");
+        let filters_dir = root.join("filters");
+        let overlays_dir = root.join("overlays");
         let server = LocalMediaServer::start(captures_dir.clone(), overlays_dir.clone())
             .map_err(|e| format!("failed to start local media server: {e}"))?;
 
@@ -656,6 +657,19 @@ fn file_name_only(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default()
+}
+
+/// Shares `captures/`, `filters/`, and `overlays/` at the workspace root during `tauri dev`
+/// (whose cwd is `apps/jcam-tauri/src-tauri`), falling back to cwd in standalone installs.
+fn resolve_data_root() -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    if cwd.file_name().is_some_and(|n| n == "src-tauri")
+        && let Some(workspace_root) = cwd.parent().and_then(Path::parent).and_then(Path::parent)
+        && workspace_root.join("Cargo.toml").is_file()
+    {
+        return workspace_root.to_path_buf();
+    }
+    cwd
 }
 
 pub fn run() {

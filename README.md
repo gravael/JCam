@@ -14,7 +14,10 @@ JCam/
 │   ├── jcam-effects/          # Real-time color grading, JSON presets, PNG & built-in overlays
 │   └── jcam-media/            # Photo (PNG/JPEG), thumbnails, & Video (MP4 via ffmpeg)
 └── apps/
-    └── jcam-desktop/          # Thin egui/eframe desktop binary
+    ├── jcam-tauri/            # Primary Tauri v2 + React + WebGL2 + Tailwind desktop app
+    │   ├── src/               # Optical UI components, precision sliders, WebGL2 GPU shader
+    │   └── src-tauri/         # Rust Tauri backend + local MJPEG/media HTTP server
+    └── jcam-desktop/          # Pure-Rust egui/wgpu desktop app
         └── src/
             ├── main.rs        # Window setup and launch
             ├── app.rs         # App state, capture actions, gallery state, shortcuts
@@ -53,9 +56,10 @@ Dependency direction is strictly acyclic: `apps/jcam-desktop` -> `jcam-capture`,
 ## Commands
 
 ```bash
-cargo run                      # Launch desktop app (default workspace member)
-cargo test --workspace         # Run all workspace unit tests
-cargo clippy --workspace       # Run workspace lints
+cd apps/jcam-tauri && npm run tauri:dev   # Launch Tauri v2 + React/WebGL2 desktop app
+cargo run                                 # Launch pure-Rust egui desktop app
+cargo test --workspace                    # Run all workspace unit tests
+cargo clippy --workspace                  # Run workspace lints
 ```
 
 Captures save into `captures/` in the current working directory.
