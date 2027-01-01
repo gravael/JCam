@@ -1,3 +1,4 @@
+import { AnimatePresence } from "motion/react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ControlDeck } from "./components/ControlDeck";
 import { GalleryView } from "./components/GalleryView";
@@ -95,7 +96,6 @@ export function App() {
       });
   }, [applyBootstrap, showToast]);
 
-  // Recording wall-clock ticker.
   useEffect(() => {
     if (!isRecording) {
       setRecordingSeconds(null);
@@ -143,12 +143,15 @@ export function App() {
     }
   }, [aspectRatio, isRecording, showToast]);
 
-  const handleUpdateColor = useCallback((params: ColorParams, presetName?: string, file?: string | null) => {
-    setColorParams(params);
-    setActiveColorName(presetName ?? "Custom");
-    setActiveCustomFile(file ?? null);
-    void api.setColorParams(params);
-  }, []);
+  const handleUpdateColor = useCallback(
+    (params: ColorParams, presetName?: string, file?: string | null) => {
+      setColorParams(params);
+      setActiveColorName(presetName ?? "Custom");
+      setActiveCustomFile(file ?? null);
+      void api.setColorParams(params);
+    },
+    [],
+  );
 
   const handleUpdateOverlay = useCallback(
     (next: OverlayState) => {
@@ -216,7 +219,6 @@ export function App() {
     [showToast],
   );
 
-  // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
@@ -270,19 +272,6 @@ export function App() {
     studioOpen,
   ]);
 
-  if (galleryOpen) {
-    return (
-      <GalleryView
-        photos={photos}
-        selected={selectedPhoto}
-        onSelect={setSelectedPhoto}
-        onClose={() => setGalleryOpen(false)}
-        onDelete={handleDeletePhoto}
-        onOpenFolder={() => void api.openFolder("captures")}
-      />
-    );
-  }
-
   const effectsCount =
     (isColorNeutral(colorParams) ? 0 : 1) +
     (overlayState.kind !== "none" && overlayState.opacity > 1e-3 ? 1 : 0);
@@ -291,19 +280,22 @@ export function App() {
     baseUrl && selectedDevice !== null ? `${baseUrl}/stream?v=${streamRev}` : null;
 
   return (
-    <div className="w-full h-full flex flex-col bg-[#07080a] overflow-hidden">
-      {!cleanHud && (
-        <TopHud
-          devices={devices}
-          selectedDevice={selectedDevice}
-          outputDims={outputDims}
-          measuredFps={measuredFps}
-          recordingSeconds={recordingSeconds}
-          effectsCount={effectsCount}
-          onSelectDevice={handleSelectDevice}
-          onRescan={handleRescan}
-        />
-      )}
+    <div className="relative w-full h-full flex flex-col bg-[#07080a] overflow-hidden">
+      <AnimatePresence initial={false}>
+        {!cleanHud && (
+          <TopHud
+            key="top-hud"
+            devices={devices}
+            selectedDevice={selectedDevice}
+            outputDims={outputDims}
+            measuredFps={measuredFps}
+            recordingSeconds={recordingSeconds}
+            effectsCount={effectsCount}
+            onSelectDevice={handleSelectDevice}
+            onRescan={handleRescan}
+          />
+        )}
+      </AnimatePresence>
 
       <div className="flex-1 min-h-0 flex">
         <Viewfinder
@@ -327,92 +319,112 @@ export function App() {
           onExitCleanHud={() => setCleanHud(false)}
         />
 
-        {!cleanHud && studioOpen && (
-          <StudioDrawer
-            colorPresets={colorPresets}
-            activeColorName={activeColorName}
-            activeCustomFile={activeCustomFile}
-            colorParams={colorParams}
-            overlayState={overlayState}
-            overlayAssets={overlayAssets}
-            onClose={() => setStudioOpen(false)}
-            onSelectColorPreset={(p) => handleUpdateColor(p.params, p.name, p.fileName)}
-            onChangeColorParams={(p) => handleUpdateColor(p)}
-            onResetColor={() => handleUpdateColor(NEUTRAL_COLOR, "None", null)}
-            onSaveColorPreset={async (name) => {
-              try {
-                const updated = await api.saveFilterPreset(name, colorParams);
-                setColorPresets(updated);
-                const created = updated.find((p) => p.name === name);
-                setActiveColorName(name);
-                setActiveCustomFile(created?.fileName ?? null);
-                showToast(`Saved filter "${name}"`);
-              } catch (err) {
-                showToast(String(err), true);
-              }
-            }}
-            onDeleteColorPreset={async (fileName) => {
-              try {
-                const updated = await api.deleteFilterPreset(fileName);
-                setColorPresets(updated);
-                handleUpdateColor(NEUTRAL_COLOR, "None", null);
-                showToast("Deleted custom filter");
-              } catch (err) {
-                showToast(String(err), true);
-              }
-            }}
-            onChangeOverlayState={handleUpdateOverlay}
-            onLoadOverlayAsset={async (fileName) => {
-              try {
-                const next = await api.loadOverlayAsset(fileName);
-                setOverlayState(next);
-              } catch (err) {
-                showToast(String(err), true);
-              }
-            }}
-            onSaveOverlayPreset={async (name) => {
-              try {
-                const updated = await api.saveOverlayPreset(name, overlayState);
-                setOverlayAssets(updated);
-                showToast(`Saved overlay "${name}"`);
-              } catch (err) {
-                showToast(String(err), true);
-              }
-            }}
-            onRescanOverlays={async () => {
-              try {
-                setOverlayAssets(await api.rescanOverlays());
-              } catch (err) {
-                showToast(String(err), true);
-              }
-            }}
-            onOpenOverlaysFolder={() => void api.openFolder("overlays")}
-          />
-        )}
+        <AnimatePresence initial={false}>
+          {!cleanHud && studioOpen && (
+            <StudioDrawer
+              key="studio-drawer"
+              colorPresets={colorPresets}
+              activeColorName={activeColorName}
+              activeCustomFile={activeCustomFile}
+              colorParams={colorParams}
+              overlayState={overlayState}
+              overlayAssets={overlayAssets}
+              onClose={() => setStudioOpen(false)}
+              onSelectColorPreset={(p) => handleUpdateColor(p.params, p.name, p.fileName)}
+              onChangeColorParams={(p) => handleUpdateColor(p)}
+              onResetColor={() => handleUpdateColor(NEUTRAL_COLOR, "None", null)}
+              onSaveColorPreset={async (name) => {
+                try {
+                  const updated = await api.saveFilterPreset(name, colorParams);
+                  setColorPresets(updated);
+                  const created = updated.find((p) => p.name === name);
+                  setActiveColorName(name);
+                  setActiveCustomFile(created?.fileName ?? null);
+                  showToast(`Saved filter "${name}"`);
+                } catch (err) {
+                  showToast(String(err), true);
+                }
+              }}
+              onDeleteColorPreset={async (fileName) => {
+                try {
+                  const updated = await api.deleteFilterPreset(fileName);
+                  setColorPresets(updated);
+                  handleUpdateColor(NEUTRAL_COLOR, "None", null);
+                  showToast("Deleted custom filter");
+                } catch (err) {
+                  showToast(String(err), true);
+                }
+              }}
+              onChangeOverlayState={handleUpdateOverlay}
+              onLoadOverlayAsset={async (fileName) => {
+                try {
+                  const next = await api.loadOverlayAsset(fileName);
+                  setOverlayState(next);
+                } catch (err) {
+                  showToast(String(err), true);
+                }
+              }}
+              onSaveOverlayPreset={async (name) => {
+                try {
+                  const updated = await api.saveOverlayPreset(name, overlayState);
+                  setOverlayAssets(updated);
+                  showToast(`Saved overlay "${name}"`);
+                } catch (err) {
+                  showToast(String(err), true);
+                }
+              }}
+              onRescanOverlays={async () => {
+                try {
+                  setOverlayAssets(await api.rescanOverlays());
+                } catch (err) {
+                  showToast(String(err), true);
+                }
+              }}
+              onOpenOverlaysFolder={() => void api.openFolder("overlays")}
+            />
+          )}
+        </AnimatePresence>
       </div>
 
-      {!cleanHud && (
-        <ControlDeck
-          mode={mode}
-          isRecording={isRecording}
-          hasFrame={outputDims !== null}
-          aspectRatio={aspectRatio}
-          mirror={mirror}
-          guide={guide}
-          studioActive={studioOpen || effectsCount > 0}
-          photos={photos}
-          onChangeMode={setMode}
-          onShutter={handleShutter}
-          onCycleRatio={handleCycleRatio}
-          onToggleMirror={() => setMirror((m) => !m)}
-          onCycleGuide={() =>
-            setGuide((g) => GUIDE_CYCLE[(GUIDE_CYCLE.indexOf(g) + 1) % GUIDE_CYCLE.length])
-          }
-          onToggleStudio={() => setStudioOpen((s) => !s)}
-          onEnterCleanHud={() => setCleanHud(true)}
-          onOpenGallery={handleOpenGallery}
-        />
-      )}
+      <AnimatePresence initial={false}>
+        {!cleanHud && (
+          <ControlDeck
+            key="control-deck"
+            mode={mode}
+            isRecording={isRecording}
+            hasFrame={outputDims !== null}
+            aspectRatio={aspectRatio}
+            mirror={mirror}
+            guide={guide}
+            studioActive={studioOpen || effectsCount > 0}
+            photos={photos}
+            onChangeMode={setMode}
+            onShutter={handleShutter}
+            onCycleRatio={handleCycleRatio}
+            onToggleMirror={() => setMirror((m) => !m)}
+            onCycleGuide={() =>
+              setGuide((g) => GUIDE_CYCLE[(GUIDE_CYCLE.indexOf(g) + 1) % GUIDE_CYCLE.length])
+            }
+            onToggleStudio={() => setStudioOpen((s) => !s)}
+            onEnterCleanHud={() => setCleanHud(true)}
+            onOpenGallery={handleOpenGallery}
+          />
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {galleryOpen && (
+          <GalleryView
+            key="gallery-view"
+            photos={photos}
+            selected={selectedPhoto}
+            onSelect={setSelectedPhoto}
+            onClose={() => setGalleryOpen(false)}
+            onDelete={handleDeletePhoto}
+            onOpenFolder={() => void api.openFolder("captures")}
+          />
+        )}
+      </AnimatePresence>
     </div>
   );
 }

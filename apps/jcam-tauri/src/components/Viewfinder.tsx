@@ -1,3 +1,5 @@
+import { CornersInIcon, WebcamSlashIcon } from "@phosphor-icons/react";
+import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useRef, useState } from "react";
 import {
   type AspectRatioLabel,
@@ -6,7 +8,7 @@ import {
   type OverlayState,
 } from "../lib/types";
 import { WebGLCameraRenderer } from "../lib/webgl";
-import { CleanFrameIcon } from "./Icons";
+import { Tip } from "./Tip";
 
 export interface ToastMessage {
   id: number;
@@ -73,11 +75,10 @@ export function Viewfinder({
   useEffect(() => {
     if (flashSeq === 0) return;
     setFlashing(true);
-    const t = window.setTimeout(() => setFlashing(false), 140);
+    const t = window.setTimeout(() => setFlashing(false), 150);
     return () => window.clearTimeout(t);
   }, [flashSeq]);
 
-  // Track available viewfinder space so the canvas fits exact aspect ratio without clipping.
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -89,7 +90,6 @@ export function Viewfinder({
     return () => ro.disconnect();
   }, []);
 
-  // Init WebGL2 renderer once.
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -101,7 +101,6 @@ export function Viewfinder({
     };
   }, []);
 
-  // Sync custom PNG overlay texture into WebGL2 whenever the PNG source changes.
   useEffect(() => {
     const renderer = rendererRef.current;
     if (!renderer) return;
@@ -121,12 +120,10 @@ export function Viewfinder({
     };
   }, [baseUrl, overlayState.kind, overlayState.value]);
 
-  // Reset signal state when stream URL switches.
   useEffect(() => {
     setHasSignal(false);
   }, [streamUrl]);
 
-  // Render loop: paints MJPEG stream frames through WebGL2 GPU shader at display cadence.
   useEffect(() => {
     if (!streamUrl) return;
     let rafId = 0;
@@ -156,7 +153,6 @@ export function Viewfinder({
       }
 
       if (activeDims && now - lastReport >= 1000) {
-        // Note: rAF measures rendered cadence (MJPEG decodes natively at camera 30fps).
         const fps = Math.min(30, (frameCount * 1000) / Math.max(1, now - lastReport));
         metricsCbRef.current(activeDims, fps);
         frameCount = 0;
@@ -185,7 +181,6 @@ export function Viewfinder({
       ref={containerRef}
       className="relative flex-1 min-w-0 min-h-0 bg-[#07080a] flex items-center justify-center overflow-hidden"
     >
-      {/* Hidden MJPEG img fed straight from Rust loopback HTTP into WebGL2 texImage2D */}
       {streamUrl && (
         <img
           ref={imgRef}
@@ -197,9 +192,9 @@ export function Viewfinder({
       )}
 
       <div
-        className={`relative overflow-hidden transition-[border-color] duration-150 ${
+        className={`relative overflow-hidden transition-[box-shadow] duration-150 ${
           hasSignal ? "opacity-100" : "opacity-0 pointer-events-none absolute"
-        } ${isRecording ? "ring-2 ring-[#e53935]" : "ring-1 ring-[#1c1f26]"}`}
+        } ${isRecording ? "ring-2 ring-[#e53935]" : "ring-1 ring-[#1d212a]"}`}
         style={{
           width: `${Math.max(1, Math.floor(fitW))}px`,
           height: `${Math.max(1, Math.floor(fitH))}px`,
@@ -209,59 +204,75 @@ export function Viewfinder({
 
         {guide !== "off" && <GuideOverlaySvg guide={guide} />}
 
-        <div
-          className={`pointer-events-none absolute inset-0 bg-white transition-opacity duration-150 ${
-            flashing ? "opacity-80" : "opacity-0"
-          }`}
-        />
+        <AnimatePresence>
+          {flashing && (
+            <motion.div
+              initial={{ opacity: 0.85 }}
+              animate={{ opacity: 0 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.15, ease: "easeOut" }}
+              className="pointer-events-none absolute inset-0 bg-white"
+            />
+          )}
+        </AnimatePresence>
       </div>
 
       {!hasSignal && (
-        <div className="relative w-[360px] h-[180px] flex flex-col items-center justify-center gap-3">
-          <svg
-            className="pointer-events-none absolute inset-0 w-full h-full text-[#242832]"
-            viewBox="0 0 360 180"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.5"
-          >
-            <path d="M1 22V1h21M359 22V1h-21M1 158v21h21M359 158v21h-21" />
-          </svg>
-          <span className="font-telemetry text-[12px] tracking-wider text-[#848a96]">
+        <div className="relative w-[360px] h-[190px] flex flex-col items-center justify-center gap-3 rounded-xl border border-[#1d212a] bg-[#0c0e12]/70">
+          <WebcamSlashIcon size={24} className="text-[#4f5563]" />
+          <span className="font-telemetry text-[11.5px] tracking-[0.12em] text-[#8a909e]">
             NO VIDEO SIGNAL
           </span>
-          <p className="text-[12px] text-[#4e5460] text-center px-6">{emptyMessage}</p>
-          <button
+          <p className="text-[12px] text-[#555c6b] text-center px-6">{emptyMessage}</p>
+          <motion.button
             type="button"
+            whileTap={{ scale: 0.96 }}
             onClick={onRescan}
-            className="mt-1 px-3.5 py-1.5 rounded-md bg-[#181b21] hover:bg-[#22262f] border border-[#262b36] text-[12px] text-[#ebedf0] transition-colors cursor-pointer"
+            className="mt-1 px-3.5 py-1.5 rounded-lg bg-[#171b22] hover:bg-[#212630] border border-[#272c38] text-[12px] font-medium text-[#eceef2] transition-colors cursor-pointer"
           >
             Scan Cameras
-          </button>
+          </motion.button>
         </div>
       )}
 
-      {cleanHud && (
-        <button
-          type="button"
-          title="Show HUD (H)"
-          onClick={onExitCleanHud}
-          className="absolute top-3 right-3 w-9 h-9 rounded-lg bg-[#0d0e11]/80 hover:bg-[#1b1e24] text-[#848a96] hover:text-[#ebedf0] flex items-center justify-center transition-colors cursor-pointer"
-        >
-          <CleanFrameIcon />
-        </button>
-      )}
+      <AnimatePresence>
+        {cleanHud && (
+          <motion.div
+            initial={{ opacity: 0, scale: 0.9 }}
+            animate={{ opacity: 1, scale: 1 }}
+            exit={{ opacity: 0, scale: 0.9 }}
+            transition={{ duration: 0.16 }}
+            className="absolute top-3 right-3"
+          >
+            <Tip label="Show HUD" shortcut="H" side="left">
+              <button
+                type="button"
+                onClick={onExitCleanHud}
+                className="w-9 h-9 rounded-lg bg-[#0f1115]/85 hover:bg-[#191d25] border border-[#222732] text-[#8a909e] hover:text-[#eceef2] flex items-center justify-center transition-colors cursor-pointer"
+              >
+                <CornersInIcon size={17} />
+              </button>
+            </Tip>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
-      {toast && (
-        <div
-          key={toast.id}
-          className={`pointer-events-none absolute bottom-4 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-md bg-[#0d0e11]/90 border font-telemetry text-[11.5px] text-[#ebedf0] ${
-            toast.isError ? "border-[#e53935]" : "border-[#2a2f3a]"
-          }`}
-        >
-          {toast.text}
-        </div>
-      )}
+      <AnimatePresence>
+        {toast && (
+          <motion.div
+            key={toast.id}
+            initial={{ opacity: 0, y: 10, scale: 0.97 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, transition: { duration: 0.14 } }}
+            transition={{ duration: 0.2, ease: [0.2, 0, 0, 1] }}
+            className={`pointer-events-none absolute bottom-4 left-1/2 -translate-x-1/2 px-3.5 py-1.5 rounded-lg bg-[#111318]/92 border font-telemetry text-[11.5px] text-[#eceef2] shadow-[0_10px_28px_rgba(0,0,0,0.45)] ${
+              toast.isError ? "border-[#e53935]" : "border-[#2a303d]"
+            }`}
+          >
+            {toast.text}
+          </motion.div>
+        )}
+      </AnimatePresence>
     </main>
   );
 }

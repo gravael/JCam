@@ -1,4 +1,7 @@
-import { useRef, useState } from "react";
+import * as Slider from "@radix-ui/react-slider";
+import { useState } from "react";
+
+export type SliderTone = "amber" | "warmth" | "tint";
 
 interface PrecisionSliderProps {
   label: string;
@@ -6,7 +9,9 @@ interface PrecisionSliderProps {
   min: number;
   max: number;
   defaultValue: number;
+  step?: number;
   format?: "signed" | "percent";
+  tone?: SliderTone;
   onChange: (next: number) => void;
 }
 
@@ -16,11 +21,12 @@ export function PrecisionSlider({
   min,
   max,
   defaultValue,
+  step = 0.01,
   format = "signed",
+  tone = "amber",
   onChange,
 }: PrecisionSliderProps) {
-  const trackRef = useRef<HTMLDivElement>(null);
-  const [dragging, setDragging] = useState(false);
+  const [scrubbing, setScrubbing] = useState(false);
 
   const span = Math.max(1e-6, max - min);
   const bipolar = min < 0 && max > 0;
@@ -28,99 +34,104 @@ export function PrecisionSlider({
   const norm = Math.max(0, Math.min(1, (value - min) / span));
   const zeroNorm = bipolar ? (0 - min) / span : 0;
 
-  const updateFromClientX = (clientX: number) => {
-    const el = trackRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const t = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
-    let next = min + t * span;
-    if (bipolar && Math.abs(next) < span * 0.018) {
-      next = 0;
-    }
-    onChange(Math.round(next * 100) / 100);
-  };
+  const fillLeft = Math.min(zeroNorm, norm) * 100;
+  const fillWidth = Math.abs(norm - zeroNorm) * 100;
 
   const display =
     format === "percent"
       ? `${Math.round(value * 100)}%`
       : `${value >= 0 ? "+" : ""}${value.toFixed(2)}`;
 
-  const fillLeft = Math.min(zeroNorm, norm) * 100;
-  const fillWidth = Math.abs(norm - zeroNorm) * 100;
+  const trackBg =
+    tone === "warmth"
+      ? "linear-gradient(90deg, rgba(84,148,235,0.48) 0%, rgba(44,48,58,0.85) 50%, rgba(245,166,35,0.58) 100%)"
+      : tone === "tint"
+        ? "linear-gradient(90deg, rgba(72,196,132,0.45) 0%, rgba(44,48,58,0.85) 50%, rgba(218,92,172,0.52) 100%)"
+        : "#20242d";
+
+  const activeFillColor =
+    tone === "warmth"
+      ? value < 0
+        ? "#67a6f8"
+        : "#f5a623"
+      : tone === "tint"
+        ? value < 0
+          ? "#55cb8f"
+          : "#df6ab3"
+        : "#f5a623";
 
   return (
-    <div className="space-y-1.5">
-      <div className="flex items-center justify-between text-[11.5px]">
-        <span className={isModified ? "text-[#ebedf0]" : "text-[#848a96]"}>{label}</span>
+    <div className="space-y-1">
+      <div
+        onDoubleClick={() => onChange(defaultValue)}
+        title="Double-click to reset"
+        className="flex items-center justify-between text-[11.5px] cursor-default"
+      >
         <span
-          className={`font-telemetry text-[10.5px] ${
-            isModified ? "text-[#f5a623]" : "text-[#4e5460]"
+          className={`transition-colors duration-150 ${
+            scrubbing || isModified ? "text-[#eceef2] font-medium" : "text-[#8a909e]"
+          }`}
+        >
+          {label}
+        </span>
+        <span
+          className={`font-telemetry text-[10.5px] transition-colors duration-150 ${
+            scrubbing
+              ? "text-white"
+              : isModified
+                ? "text-[#f5a623]"
+                : "text-[#4f5563]"
           }`}
         >
           {display}
         </span>
       </div>
 
-      <div
-        ref={trackRef}
-        role="slider"
-        tabIndex={0}
-        aria-label={label}
-        aria-valuemin={min}
-        aria-valuemax={max}
-        aria-valuenow={value}
+      <Slider.Root
+        value={[value]}
+        min={min}
+        max={max}
+        step={step}
+        onValueChange={([raw]) => {
+          if (raw === undefined) return;
+          const next = bipolar && Math.abs(raw) < span * 0.014 ? 0 : raw;
+          onChange(Math.round(next * 100) / 100);
+        }}
+        onPointerDown={() => setScrubbing(true)}
+        onPointerUp={() => setScrubbing(false)}
         onDoubleClick={() => onChange(defaultValue)}
-        onPointerDown={(e) => {
-          e.currentTarget.setPointerCapture(e.pointerId);
-          setDragging(true);
-          updateFromClientX(e.clientX);
-        }}
-        onPointerMove={(e) => {
-          if (dragging) updateFromClientX(e.clientX);
-        }}
-        onPointerUp={(e) => {
-          if (dragging) {
-            e.currentTarget.releasePointerCapture(e.pointerId);
-            setDragging(false);
-          }
-        }}
-        onKeyDown={(e) => {
-          const step = span * 0.02;
-          if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
-            e.preventDefault();
-            onChange(Math.max(min, Math.round((value - step) * 100) / 100));
-          } else if (e.key === "ArrowRight" || e.key === "ArrowUp") {
-            e.preventDefault();
-            onChange(Math.min(max, Math.round((value + step) * 100) / 100));
-          } else if (e.key === "0") {
-            e.preventDefault();
-            onChange(defaultValue);
-          }
-        }}
-        className="group relative h-5 flex items-center cursor-pointer touch-none outline-none"
+        aria-label={label}
+        className="group relative flex h-5 w-full touch-none select-none items-center cursor-pointer"
       >
-        <div className="relative w-full h-[2.5px] rounded-full bg-[#22262f]">
+        <Slider.Track
+          className="relative h-[3px] w-full grow rounded-full overflow-visible"
+          style={{ background: trackBg }}
+        >
           {bipolar && (
-            <div
-              className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-[1px] h-2 bg-[#4e5460]"
+            <span
+              className="pointer-events-none absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-[1px] h-2.5 bg-[#535a6a]"
               style={{ left: `${zeroNorm * 100}%` }}
             />
           )}
-          <div
-            className="absolute top-0 bottom-0 rounded-full bg-[#f5a623]"
-            style={{ left: `${fillLeft}%`, width: `${fillWidth}%` }}
+          <span
+            className="pointer-events-none absolute top-0 bottom-0 rounded-full transition-[background-color] duration-150"
+            style={{
+              left: `${fillLeft}%`,
+              width: `${fillWidth}%`,
+              backgroundColor: activeFillColor,
+            }}
           />
-        </div>
+          <Slider.Range className="hidden" />
+        </Slider.Track>
 
-        <div
-          className={`absolute top-1/2 -translate-y-1/2 -translate-x-1/2 rounded-full border border-[#07080a] transition-transform duration-100 ${
-            dragging
+        <Slider.Thumb
+          className={`block rounded-full border border-[#07080a] shadow-[0_1px_4px_rgba(0,0,0,0.65)] outline-none focus-visible:ring-2 focus-visible:ring-[#f5a623]/70 transition-[width,height,background-color,transform] duration-150 ${
+            scrubbing
               ? "w-3.5 h-3.5 bg-white scale-105"
               : "w-2.5 h-2.5 bg-[#e2e5ea] group-hover:w-3 group-hover:h-3 group-hover:bg-white"
           }`}
-          style={{ left: `${norm * 100}%` }}
         />
-      </div>
+      </Slider.Root>
     </div>
   );
 }
