@@ -1,13 +1,226 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 
 use jcam_core::Frame;
 use nokhwa::Camera;
+use nokhwa::buffer::Buffer;
 use nokhwa::pixel_format::RgbAFormat;
-use nokhwa::utils::{CameraIndex, RequestedFormat, RequestedFormatType};
+use nokhwa::utils::{CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType};
 
 use crate::CaptureError;
+
+/// Latest compressed MJPEG frame plus raw nokhwa buffer for zero-copy live streaming
+/// and on-demand RGBA decoding (photo snaps / video recording).
+#[derive(Clone)]
+pub struct PacketSnapshot {
+    pub seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub mjpeg: Option<Vec<u8>>,
+    raw: Buffer,
+}
+
+impl PacketSnapshot {
+    /// Decodes this raw camera packet into a validated RGBA `Frame`.
+    pub fn decode_rgba(&self) -> Result<Frame, CaptureError> {
+        let res = self.raw.resolution();
+        let needed = (res.width_x as usize)
+            .saturating_mul(res.height_y as usize)
+            .saturating_mul(4);
+        let mut rgba = vec![0u8; needed];
+        self.raw.decode_image_to_buffer::<RgbAFormat>(&mut rgba)?;
+        Ok(Frame::new(res.width_x, res.height_y, rgba)?)
+    }
+}
+
+#[derive(Default)]
+struct RawSlot {
+    latest: Option<PacketSnapshot>,
+    error: Option<String>,
+    closed: bool,
+}
+
+/// Background camera stream that keeps raw packets (zero-copy MJPEG when supported)
+/// and wakes waiting stream consumers via a condvar.
+pub struct RawCaptureStream {
+    stop: Arc<AtomicBool>,
+    shared: Arc<(Mutex<RawSlot>, Condvar)>,
+    fps: u32,
+    resolution: (u32, u32),
+    worker: Option<JoinHandle<()>>,
+}
+
+impl RawCaptureStream {
+    pub fn start(
+        index: CameraIndex,
+        on_frame: impl Fn(&PacketSnapshot) + Send + 'static,
+    ) -> Result<Self, CaptureError> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new((Mutex::new(RawSlot::default()), Condvar::new()));
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(u32, (u32, u32)), CaptureError>>(1);
+
+        let worker_stop = Arc::clone(&stop);
+        let worker_shared = Arc::clone(&shared);
+
+        let worker = thread::Builder::new()
+            .name("jcam-raw-capture".to_owned())
+            .spawn(move || {
+                disable_dynamic_framerate(&index);
+
+                let format = RequestedFormat::new::<RgbAFormat>(
+                    RequestedFormatType::AbsoluteHighestFrameRate,
+                );
+                let mut camera = match Camera::new(index, format) {
+                    Ok(cam) => cam,
+                    Err(err) => {
+                        let _ = init_tx.send(Err(err.into()));
+                        return;
+                    }
+                };
+                if let Err(err) = camera.open_stream() {
+                    let _ = init_tx.send(Err(err.into()));
+                    return;
+                }
+
+                let fmt = camera.camera_format();
+                let fps = fmt.frame_rate().max(1);
+                let res = fmt.resolution();
+                let _ = init_tx.send(Ok((fps, (res.width_x, res.height_y))));
+
+                let mut seq = 0u64;
+                while !worker_stop.load(Ordering::Relaxed) {
+                    match camera.frame() {
+                        Ok(buffer) => {
+                            seq = seq.wrapping_add(1);
+                            let r = buffer.resolution();
+                            let mjpeg = if buffer.source_frame_format() == FrameFormat::MJPEG {
+                                Some(buffer.buffer().to_vec())
+                            } else {
+                                None
+                            };
+                            let snap = PacketSnapshot {
+                                seq,
+                                width: r.width_x,
+                                height: r.height_y,
+                                mjpeg,
+                                raw: buffer,
+                            };
+                            on_frame(&snap);
+
+                            let (lock, cvar) = &*worker_shared;
+                            if let Ok(mut guard) = lock.lock() {
+                                guard.latest = Some(snap);
+                                guard.error = None;
+                                cvar.notify_all();
+                            }
+                        }
+                        Err(err) => {
+                            let (lock, cvar) = &*worker_shared;
+                            if let Ok(mut guard) = lock.lock() {
+                                guard.error = Some(err.to_string());
+                                cvar.notify_all();
+                            }
+                            thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                    }
+                }
+
+                let _ = camera.stop_stream();
+                let (lock, cvar) = &*worker_shared;
+                if let Ok(mut guard) = lock.lock() {
+                    guard.closed = true;
+                    cvar.notify_all();
+                }
+            })?;
+
+        let (fps, resolution) = match init_rx.recv() {
+            Ok(Ok(info)) => info,
+            Ok(Err(err)) => {
+                let _ = worker.join();
+                return Err(err);
+            }
+            Err(_) => {
+                let _ = worker.join();
+                return Err(CaptureError::InitAborted);
+            }
+        };
+
+        Ok(Self {
+            stop,
+            shared,
+            fps,
+            resolution,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn nominal_fps(&self) -> u32 {
+        self.fps
+    }
+
+    pub fn resolution(&self) -> (u32, u32) {
+        self.resolution
+    }
+
+    /// Returns a clone of the most recent packet snapshot without blocking.
+    pub fn latest(&self) -> Option<PacketSnapshot> {
+        let (lock, _) = &*self.shared;
+        lock.lock().ok().and_then(|g| g.latest.clone())
+    }
+
+    /// Returns a handle suitable for streaming consumers waiting for new frames.
+    pub fn subscriber(&self) -> RawStreamSubscriber {
+        RawStreamSubscriber {
+            shared: Arc::clone(&self.shared),
+            last_seq: 0,
+        }
+    }
+}
+
+impl Drop for RawCaptureStream {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut guard) = lock.lock() {
+            guard.closed = true;
+            cvar.notify_all();
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Blocking subscriber that wakes immediately on each new raw camera packet.
+#[derive(Clone)]
+pub struct RawStreamSubscriber {
+    shared: Arc<(Mutex<RawSlot>, Condvar)>,
+    last_seq: u64,
+}
+
+impl RawStreamSubscriber {
+    /// Waits for the next packet newer than the previous one, or returns `None` when closed.
+    pub fn next_packet(&mut self) -> Option<PacketSnapshot> {
+        let (lock, cvar) = &*self.shared;
+        let mut guard = lock.lock().ok()?;
+        loop {
+            if let Some(snap) = guard.latest.as_ref()
+                && snap.seq != self.last_seq
+            {
+                self.last_seq = snap.seq;
+                return Some(snap.clone());
+            }
+            if guard.closed {
+                return None;
+            }
+            let (next_guard, _) = cvar
+                .wait_timeout(guard, std::time::Duration::from_millis(500))
+                .ok()?;
+            guard = next_guard;
+        }
+    }
+}
 
 #[derive(Default)]
 struct FrameSlot {
