@@ -59,6 +59,14 @@ export function App() {
   const [activeLensFile, setActiveLensFile] = useState<string | null>(null);
   const [lensScript, setLensScript] = useState("");
   const [lensError, setLensError] = useState<string | null>(null);
+  const [builtinLensIcons, setBuiltinLensIcons] = useState<Record<string, string>>(() => {
+    try {
+      const raw = localStorage.getItem("jcam.lensIcons");
+      return raw ? (JSON.parse(raw) as Record<string, string>) : {};
+    } catch {
+      return {};
+    }
+  });
 
   // Gallery state
   const [galleryOpen, setGalleryOpen] = useState(false);
@@ -360,6 +368,7 @@ export function App() {
               overlayState={overlayState}
               overlayAssets={overlayAssets}
               lensPresets={lensPresets}
+              builtinLensIcons={builtinLensIcons}
               activeLensName={activeLensName}
               activeLensFile={activeLensFile}
               lensScript={lensScript}
@@ -426,14 +435,39 @@ export function App() {
                 setActiveLensName("Custom");
                 setActiveLensFile(null);
               }}
-              onSaveLensPreset={async (name, script) => {
+              onSaveLensPreset={async (name, script, icon) => {
                 try {
-                  const updated = await api.saveLensPreset(name, script);
+                  const updated = await api.saveLensPreset(name, script, icon);
                   setLensPresets(updated);
                   const created = updated.find((l) => l.name === name);
                   setActiveLensName(name);
                   setActiveLensFile(created?.fileName ?? null);
                   showToast(`Saved lens "${name}"`);
+                } catch (err) {
+                  showToast(String(err), true);
+                }
+              }}
+              onUpdateLensIcon={async (target, icon) => {
+                if (target.kind === "builtin") {
+                  setBuiltinLensIcons((prev) => {
+                    const next = { ...prev };
+                    if (icon === null) {
+                      delete next[target.id];
+                    } else {
+                      next[target.id] = icon;
+                    }
+                    try {
+                      localStorage.setItem("jcam.lensIcons", JSON.stringify(next));
+                    } catch {
+                      // Ignore storage quota issues.
+                    }
+                    return next;
+                  });
+                  return;
+                }
+                try {
+                  const updated = await api.updateLensIcon(target.fileName, icon);
+                  setLensPresets(updated);
                 } catch (err) {
                   showToast(String(err), true);
                 }

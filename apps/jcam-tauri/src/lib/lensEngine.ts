@@ -3,6 +3,7 @@ import type { Point2D, TrackedFace } from "./faceTracker";
 export interface BuiltinLens {
   id: string;
   name: string;
+  icon: string;
   script: string;
   fileName: string | null;
 }
@@ -57,12 +58,14 @@ export const BUILTIN_LENSES: BuiltinLens[] = [
   {
     id: "none",
     name: "None",
+    icon: "prohibit",
     script: "",
     fileName: null,
   },
   {
     id: "puppy",
     name: "Puppy",
+    icon: "dog",
     fileName: null,
     script: `// Classic Puppy Lens — ears crown the head, nose centers on apex, tongue emerges on jawOpen
 lens.part("dog_ears", face.forehead, {
@@ -94,6 +97,7 @@ if (face.blend.jawOpen > 0.20) {
   {
     id: "cat",
     name: "Cat",
+    icon: "cat",
     fileName: null,
     script: `// Pointed cat ears, whiskers, and rosy cheeks
 lens.part("cat_ears", face.forehead, {
@@ -114,6 +118,7 @@ lens.part("cat_whiskers", face.noseTip, {
   {
     id: "shades",
     name: "Shades",
+    icon: "sunglasses",
     fileName: null,
     script: `// Glossy cinema shades tracking eyes and head tilt
 lens.part("sunglasses", face.noseBridge, {
@@ -125,6 +130,7 @@ lens.part("sunglasses", face.noseBridge, {
   {
     id: "halo",
     name: "Halo",
+    icon: "sparkle",
     fileName: null,
     script: `// Floating golden halo + soft blush
 const bob = Math.sin(time * 2.6) * face.height * 0.025;

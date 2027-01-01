@@ -6,7 +6,9 @@ pub mod preset;
 
 pub use color::{ColorParams, ColorPreset, builtin_color_presets};
 pub use error::EffectsError;
-pub use lens::{LensScriptPreset, delete_lens_preset, list_lens_presets, save_lens_preset};
+pub use lens::{
+    LensScriptPreset, delete_lens_preset, list_lens_presets, save_lens_preset, update_lens_icon,
+};
 pub use overlay::{
     BuiltinOverlay, OverlayConfig, OverlayFit, OverlayLayer, OverlaySource, load_overlay_rgba,
 };

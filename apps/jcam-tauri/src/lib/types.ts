@@ -92,6 +92,7 @@ export interface OverlayAssetDto {
 export interface LensPresetDto {
   name: string;
   script: string;
+  icon: string | null;
   fileName: string;
 }
 

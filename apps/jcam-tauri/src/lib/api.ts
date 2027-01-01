@@ -21,8 +21,10 @@ export const api = {
   setOverlayState: (overlay: OverlayState) => invoke<void>("set_overlay_state", { overlay }),
   takePhoto: () => invoke<PhotoDto>("take_photo"),
   saveRenderedPhoto: (pngBytes: number[]) => invoke<PhotoDto>("save_rendered_photo", { pngBytes }),
-  saveLensPreset: (name: string, script: string) =>
-    invoke<LensPresetDto[]>("save_lens_preset_cmd", { name, script }),
+  saveLensPreset: (name: string, script: string, icon: string | null) =>
+    invoke<LensPresetDto[]>("save_lens_preset_cmd", { name, script, icon }),
+  updateLensIcon: (fileName: string, icon: string | null) =>
+    invoke<LensPresetDto[]>("update_lens_icon_cmd", { fileName, icon }),
   deleteLensPreset: (fileName: string) =>
     invoke<LensPresetDto[]>("delete_lens_preset_cmd", { fileName }),
   startRecording: () => invoke<string>("start_recording"),

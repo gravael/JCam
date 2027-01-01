@@ -12,7 +12,7 @@ use jcam_effects::{
     BuiltinOverlay, ColorParams, ColorPreset, OverlayConfig, OverlayFit, OverlayLayer,
     OverlaySource, builtin_color_presets, delete_color_preset, delete_lens_preset,
     list_color_presets, list_lens_presets, list_overlay_assets, load_overlay_preset,
-    save_color_preset, save_lens_preset, save_overlay_preset,
+    save_color_preset, save_lens_preset, save_overlay_preset, update_lens_icon,
 };
 use jcam_media::{VideoRecorder, capture_path, list_photos, save_photo};
 use mjpeg_server::{LocalMediaServer, is_safe_filename};
@@ -48,6 +48,7 @@ pub struct OverlayAssetDto {
 pub struct LensPresetDto {
     pub name: String,
     pub script: String,
+    pub icon: Option<String>,
     pub file_name: String,
 }
 
@@ -255,6 +256,7 @@ impl BackendState {
                 Some(LensPresetDto {
                     name: p.name,
                     script: p.script,
+                    icon: p.icon,
                     file_name,
                 })
             })
@@ -445,17 +447,50 @@ fn save_rendered_photo(
     Ok(PhotoDto { file_name, url })
 }
 
+const MAX_LENS_ICON_BYTES: usize = 128 * 1024;
+
+fn validate_lens_icon(icon: Option<&str>) -> Result<(), String> {
+    if let Some(val) = icon
+        && val.len() > MAX_LENS_ICON_BYTES
+    {
+        return Err("lens icon exceeds 128 KB limit".to_owned());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn save_lens_preset_cmd(
     state: State<'_, ManagedBackend>,
     name: String,
     script: String,
+    icon: Option<String>,
 ) -> Result<Vec<LensPresetDto>, String> {
+    validate_lens_icon(icon.as_deref())?;
     let backend = state
         .0
         .lock()
         .map_err(|_| "state lock poisoned".to_owned())?;
-    save_lens_preset(&backend.lenses_dir, &name, &script).map_err(|e| e.to_string())?;
+    save_lens_preset(&backend.lenses_dir, &name, &script, icon.as_deref())
+        .map_err(|e| e.to_string())?;
+    Ok(backend.lens_preset_dtos())
+}
+
+#[tauri::command]
+fn update_lens_icon_cmd(
+    state: State<'_, ManagedBackend>,
+    file_name: String,
+    icon: Option<String>,
+) -> Result<Vec<LensPresetDto>, String> {
+    if !is_safe_filename(&file_name) {
+        return Err("invalid filename".to_owned());
+    }
+    validate_lens_icon(icon.as_deref())?;
+    let backend = state
+        .0
+        .lock()
+        .map_err(|_| "state lock poisoned".to_owned())?;
+    let path = backend.lenses_dir.join(&file_name);
+    update_lens_icon(&path, icon.as_deref()).map_err(|e| e.to_string())?;
     Ok(backend.lens_preset_dtos())
 }
 
@@ -794,6 +829,7 @@ pub fn run() {
             take_photo,
             save_rendered_photo,
             save_lens_preset_cmd,
+            update_lens_icon_cmd,
             delete_lens_preset_cmd,
             start_recording,
             stop_recording,

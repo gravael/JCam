@@ -6,6 +6,7 @@ import {
   ArrowsClockwiseIcon,
   CodeIcon,
   FolderOpenIcon,
+  PencilSimpleIcon,
   SmileyIcon,
   StackIcon,
   TrashIcon,
@@ -23,6 +24,7 @@ import type {
   OverlayAssetDto,
   OverlayState,
 } from "../lib/types";
+import { LensIcon, LensIconPicker, isCustomImageIcon } from "./LensIconPicker";
 import { PrecisionSlider } from "./PrecisionSlider";
 import { Tip } from "./Tip";
 
@@ -59,6 +61,7 @@ interface StudioDrawerProps {
   overlayState: OverlayState;
   overlayAssets: OverlayAssetDto[];
   lensPresets: LensPresetDto[];
+  builtinLensIcons: Record<string, string>;
   activeLensName: string;
   activeLensFile: string | null;
   lensScript: string;
@@ -76,7 +79,11 @@ interface StudioDrawerProps {
   onOpenOverlaysFolder: () => void;
   onSelectLens: (name: string, script: string, fileName: string | null) => void;
   onChangeLensScript: (script: string) => void;
-  onSaveLensPreset: (name: string, script: string) => void;
+  onSaveLensPreset: (name: string, script: string, icon: string | null) => void;
+  onUpdateLensIcon: (
+    target: { kind: "builtin"; id: string } | { kind: "custom"; fileName: string },
+    icon: string | null,
+  ) => void;
   onDeleteLensPreset: (fileName: string) => void;
   onOpenLensesFolder: () => void;
 }
@@ -107,6 +114,7 @@ export function StudioDrawer({
   overlayState,
   overlayAssets,
   lensPresets,
+  builtinLensIcons,
   activeLensName,
   activeLensFile,
   lensScript,
@@ -125,6 +133,7 @@ export function StudioDrawer({
   onSelectLens,
   onChangeLensScript,
   onSaveLensPreset,
+  onUpdateLensIcon,
   onDeleteLensPreset,
   onOpenLensesFolder,
 }: StudioDrawerProps) {
@@ -133,6 +142,7 @@ export function StudioDrawer({
   const [filterDraft, setFilterDraft] = useState("");
   const [overlayDraft, setOverlayDraft] = useState("");
   const [lensDraft, setLensDraft] = useState("");
+  const [lensIconDraft, setLensIconDraft] = useState("sparkle");
   const [rescanSpin, setRescanSpin] = useState(0);
 
   const patchColor = <K extends keyof ColorParams>(key: K, val: number) => {
@@ -141,9 +151,31 @@ export function StudioDrawer({
 
   const drawerWidth = tab === "lens" && scriptOpen ? 440 : 300;
   const allLenses = [
-    ...BUILTIN_LENSES.map((b) => ({ name: b.name, script: b.script, fileName: b.fileName })),
-    ...lensPresets.map((c) => ({ name: c.name, script: c.script, fileName: c.fileName })),
+    ...BUILTIN_LENSES.map((b) => ({
+      key: `builtin:${b.id}`,
+      builtinId: b.id,
+      name: b.name,
+      icon: builtinLensIcons[b.id] ?? b.icon,
+      defaultIcon: b.icon,
+      script: b.script,
+      fileName: b.fileName,
+    })),
+    ...lensPresets.map((c) => ({
+      key: `custom:${c.fileName}`,
+      builtinId: null as string | null,
+      name: c.name,
+      icon: c.icon ?? "sparkle",
+      defaultIcon: "sparkle",
+      script: c.script,
+      fileName: c.fileName,
+    })),
   ];
+
+  const activeLensItem =
+    allLenses.find((l) =>
+      activeLensFile ? l.fileName === activeLensFile : l.name === activeLensName && !l.fileName,
+    ) ?? null;
+  const canCustomizeActiveLens = activeLensItem !== null && activeLensItem.builtinId !== "none";
 
   return (
     <motion.aside
@@ -239,6 +271,43 @@ export function StudioDrawer({
                       FACE LENSES
                     </span>
                     <div className="flex items-center gap-1">
+                      {canCustomizeActiveLens && activeLensItem && (
+                        <LensIconPicker
+                          value={activeLensItem.icon}
+                          onChange={(nextIcon) => {
+                            if (activeLensItem.builtinId) {
+                              onUpdateLensIcon(
+                                { kind: "builtin", id: activeLensItem.builtinId },
+                                nextIcon,
+                              );
+                            } else if (activeLensItem.fileName) {
+                              onUpdateLensIcon(
+                                { kind: "custom", fileName: activeLensItem.fileName },
+                                nextIcon,
+                              );
+                            }
+                          }}
+                          onReset={
+                            activeLensItem.builtinId && builtinLensIcons[activeLensItem.builtinId]
+                              ? () =>
+                                  onUpdateLensIcon(
+                                    { kind: "builtin", id: activeLensItem.builtinId! },
+                                    null,
+                                  )
+                              : undefined
+                          }
+                          trigger={
+                            <button
+                              type="button"
+                              title={`Customize ${activeLensItem.name} icon`}
+                              aria-label={`Customize ${activeLensItem.name} icon`}
+                              className="w-6 h-6 rounded flex items-center justify-center text-[#7d8494] hover:text-[#f5a623] hover:bg-[#191d25] transition-colors cursor-pointer"
+                            >
+                              <PencilSimpleIcon size={13} />
+                            </button>
+                          }
+                        />
+                      )}
                       <Tip label="Open lenses folder" side="top">
                         <button
                           type="button"
@@ -265,30 +334,37 @@ export function StudioDrawer({
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-1.5">
+                  <div className="grid grid-cols-[repeat(auto-fill,minmax(54px,1fr))] gap-2">
                     {allLenses.map((lens) => {
-                      const selected = lens.name === activeLensName;
+                      const selected = activeLensFile
+                        ? lens.fileName === activeLensFile
+                        : lens.name === activeLensName && !lens.fileName;
+                      const customImg = isCustomImageIcon(lens.icon);
                       return (
-                        <motion.button
-                          key={`${lens.name}-${lens.fileName ?? "builtin"}`}
-                          type="button"
-                          whileTap={{ scale: 0.97 }}
-                          onClick={() => onSelectLens(lens.name, lens.script, lens.fileName)}
-                          className={`relative h-9 px-3 rounded-lg text-left text-[11.5px] font-medium truncate transition-colors cursor-pointer ${
-                            selected
-                              ? "bg-[#191d25] text-[#eceef2]"
-                              : "bg-[#14171d] text-[#9aa0ac] hover:bg-[#191d25] hover:text-[#eceef2]"
-                          }`}
-                        >
-                          {selected && (
-                            <motion.span
-                              layoutId="jcamActiveLens"
-                              transition={{ type: "spring", stiffness: 520, damping: 36 }}
-                              className="pointer-events-none absolute inset-0 rounded-lg border border-[#f5a623]/75"
-                            />
-                          )}
-                          {lens.name}
-                        </motion.button>
+                        <Tip key={lens.key} label={lens.name} side="top">
+                          <motion.button
+                            type="button"
+                            aria-label={lens.name}
+                            whileTap={{ scale: 0.94 }}
+                            onClick={() => onSelectLens(lens.name, lens.script, lens.fileName)}
+                            className={`relative aspect-square rounded-xl flex items-center justify-center overflow-hidden transition-colors cursor-pointer ${
+                              customImg ? "p-0" : ""
+                            } ${
+                              selected
+                                ? "bg-[#1a1f29] text-[#f5a623]"
+                                : "bg-[#14171d] text-[#9aa0ac] hover:bg-[#191d25] hover:text-[#eceef2]"
+                            } shadow-[inset_0_1px_0_rgba(255,255,255,0.03)]`}
+                          >
+                            <LensIcon icon={lens.icon} active={selected} size={23} />
+                            {selected && (
+                              <motion.span
+                                layoutId="jcamActiveLens"
+                                transition={{ type: "spring", stiffness: 520, damping: 36 }}
+                                className="pointer-events-none absolute inset-0 rounded-xl border-[1.5px] border-[#f5a623]/85"
+                              />
+                            )}
+                          </motion.button>
+                        </Tip>
                       );
                     })}
                   </div>
@@ -342,11 +418,26 @@ export function StudioDrawer({
                           e.preventDefault();
                           const trimmed = lensDraft.trim();
                           if (!trimmed || !lensScript.trim()) return;
-                          onSaveLensPreset(trimmed, lensScript);
+                          onSaveLensPreset(trimmed, lensScript, lensIconDraft);
                           setLensDraft("");
                         }}
                         className="flex gap-1.5"
                       >
+                        <LensIconPicker
+                          value={lensIconDraft}
+                          onChange={setLensIconDraft}
+                          align="start"
+                          trigger={
+                            <button
+                              type="button"
+                              title="Pick lens icon"
+                              aria-label="Pick lens icon"
+                              className="w-8 h-8 shrink-0 rounded-lg bg-[#13161c] hover:bg-[#1b1f29] border border-[#222732] hover:border-[#f5a623]/60 text-[#eceef2] flex items-center justify-center overflow-hidden transition-colors cursor-pointer"
+                            >
+                              <LensIcon icon={lensIconDraft} active size={16} />
+                            </button>
+                          }
+                        />
                         <input
                           type="text"
                           value={lensDraft}

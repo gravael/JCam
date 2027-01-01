@@ -11,12 +11,19 @@ use crate::EffectsError;
 pub struct LensScriptPreset {
     pub name: String,
     pub script: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     #[serde(skip)]
     pub path: Option<PathBuf>,
 }
 
 /// Saves a custom lens script preset as JSON under `<dir>/<slug>.json`.
-pub fn save_lens_preset(dir: &Path, name: &str, script: &str) -> Result<PathBuf, EffectsError> {
+pub fn save_lens_preset(
+    dir: &Path,
+    name: &str,
+    script: &str,
+    icon: Option<&str>,
+) -> Result<PathBuf, EffectsError> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
         return Err(EffectsError::EmptyName);
@@ -27,10 +34,26 @@ pub fn save_lens_preset(dir: &Path, name: &str, script: &str) -> Result<PathBuf,
     let payload = LensScriptPreset {
         name: trimmed.to_owned(),
         script: script.to_owned(),
+        icon: normalize_icon(icon),
         path: None,
     };
     fs::write(&path, serde_json::to_string_pretty(&payload)?)?;
     Ok(path)
+}
+
+/// Updates only the icon field of an existing saved lens JSON file.
+pub fn update_lens_icon(path: &Path, icon: Option<&str>) -> Result<(), EffectsError> {
+    let raw = fs::read_to_string(path)?;
+    let mut preset: LensScriptPreset = serde_json::from_str(&raw)?;
+    preset.icon = normalize_icon(icon);
+    fs::write(path, serde_json::to_string_pretty(&preset)?)?;
+    Ok(())
+}
+
+fn normalize_icon(icon: Option<&str>) -> Option<String> {
+    icon.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 /// Lists all saved custom lens scripts in `dir`, sorted by name.
@@ -94,14 +117,26 @@ mod tests {
         let dir = std::env::temp_dir().join("jcam-effects-lens-test");
         let _ = fs::remove_dir_all(&dir);
 
-        let script = r#"lens.builtin("dog_ears", face.forehead, { width: face.width * 1.4 });"#;
-        let path = save_lens_preset(&dir, "../My Dog!", script).unwrap_or_else(|e| panic!("{e}"));
+        let script = r#"lens.part("dog_ears", face.forehead, { width: face.width * 1.4 });"#;
+        let path = save_lens_preset(&dir, "../My Dog!", script, Some("dog"))
+            .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(path.parent(), Some(dir.as_path()));
 
         let listed = list_lens_presets(&dir);
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "../My Dog!");
         assert_eq!(listed[0].script, script);
+        assert_eq!(listed[0].icon.as_deref(), Some("dog"));
+
+        update_lens_icon(&path, Some("crown")).unwrap_or_else(|e| panic!("{e}"));
+        let updated = list_lens_presets(&dir);
+        assert_eq!(updated[0].icon.as_deref(), Some("crown"));
+
+        // Legacy JSON without an `icon` field must still deserialize cleanly.
+        let legacy: LensScriptPreset =
+            serde_json::from_str(r#"{"name":"Old","script":"// hi"}"#)
+                .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(legacy.icon, None);
 
         delete_lens_preset(&path).unwrap_or_else(|e| panic!("{e}"));
         assert!(list_lens_presets(&dir).is_empty());
