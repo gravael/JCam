@@ -6,6 +6,11 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use jcam_capture::{CameraDevice, CaptureStream, list_devices};
 use jcam_core::{AspectRatio, Frame, FramePipeline};
+use jcam_effects::{
+    ColorParams, ColorPreset, OverlayAsset, OverlayLayer, builtin_color_presets,
+    delete_color_preset, list_color_presets, list_overlay_assets, load_overlay_preset,
+    save_color_preset, save_overlay_preset,
+};
 use jcam_media::{
     VideoRecorder, capture_path, frame_thumbnail, list_photos, load_photo, load_thumbnail,
     save_photo,
@@ -13,6 +18,7 @@ use jcam_media::{
 
 use crate::ui::control_deck::{self, ControlDeckState};
 use crate::ui::gallery::{self, GalleryEntry, GalleryState};
+use crate::ui::studio::{self, StudioState, StudioTab};
 use crate::ui::top_bar::{self, TopBarState};
 use crate::ui::viewfinder::{self, ViewfinderState};
 use crate::ui::{CaptureMode, GuideOverlay, Toast, theme};
@@ -34,10 +40,29 @@ pub struct JCamApp {
     pipeline: FramePipeline,
     latest_frame: Option<Frame>,
     texture: Option<egui::TextureHandle>,
+    frame_counter: u32,
+
+    // Gallery
     gallery_open: bool,
     gallery_items: Vec<GalleryEntry>,
     selected_photo: usize,
     preview_photo: Option<LoadedPreview>,
+
+    // Filter & Overlay Studio
+    studio_open: bool,
+    studio_tab: StudioTab,
+    filters_dir: PathBuf,
+    overlays_dir: PathBuf,
+    color_presets: Vec<ColorPreset>,
+    active_color_name: String,
+    active_custom_path: Option<PathBuf>,
+    color_params: ColorParams,
+    filter_name_draft: String,
+    overlay_layer: OverlayLayer,
+    overlay_assets: Vec<OverlayAsset>,
+    overlay_name_draft: String,
+
+    // Recording & viewfinder
     recorder: Option<VideoRecorder>,
     recording_started_at: Option<Instant>,
     output_dir: PathBuf,
@@ -66,10 +91,23 @@ impl JCamApp {
             pipeline: FramePipeline::new(),
             latest_frame: None,
             texture: None,
+            frame_counter: 0,
             gallery_open: false,
             gallery_items: Vec::new(),
             selected_photo: 0,
             preview_photo: None,
+            studio_open: false,
+            studio_tab: StudioTab::Filter,
+            filters_dir: PathBuf::from("filters"),
+            overlays_dir: PathBuf::from("overlays"),
+            color_presets: Vec::new(),
+            active_color_name: "None".to_owned(),
+            active_custom_path: None,
+            color_params: ColorParams::default(),
+            filter_name_draft: String::new(),
+            overlay_layer: OverlayLayer::default(),
+            overlay_assets: Vec::new(),
+            overlay_name_draft: String::new(),
             recorder: None,
             recording_started_at: None,
             output_dir: PathBuf::from("captures"),
@@ -85,9 +123,21 @@ impl JCamApp {
             fps_frame_count: 0,
             measured_fps: 0.0,
         };
+        app.reload_color_presets();
+        app.reload_overlay_assets();
         app.scan_gallery();
         app.refresh_devices();
         app
+    }
+
+    fn reload_color_presets(&mut self) {
+        let mut presets = builtin_color_presets();
+        presets.extend(list_color_presets(&self.filters_dir));
+        self.color_presets = presets;
+    }
+
+    fn reload_overlay_assets(&mut self) {
+        self.overlay_assets = list_overlay_assets(&self.overlays_dir);
     }
 
     fn scan_gallery(&mut self) {
@@ -103,14 +153,12 @@ impl JCamApp {
         self.selected_photo = 0;
         self.preview_photo = None;
 
-        // Preload newest thumbnail so the bottom-left button shows the latest shot on launch.
         if let Some(first) = self.gallery_items.first_mut() {
             load_entry_thumb(&self.ctx, first);
         }
     }
 
     fn open_gallery(&mut self) {
-        // Pick up any photos added or removed outside the app while keeping cached textures.
         let disk_paths = list_photos(&self.output_dir);
         let mut old_items = std::mem::take(&mut self.gallery_items);
         self.gallery_items = disk_paths
@@ -272,6 +320,10 @@ impl JCamApp {
 
         if let Some(frame) = stream.poll_frame() {
             let mut frame = frame.crop_aspect(self.aspect_ratio);
+            self.frame_counter = self.frame_counter.wrapping_add(1);
+            self.color_params
+                .apply_with_seed(&mut frame, self.frame_counter);
+            self.overlay_layer.composite(&mut frame);
             self.pipeline.process(&mut frame);
 
             self.fps_frame_count += 1;
@@ -337,13 +389,14 @@ impl JCamApp {
             return;
         }
 
-        let (space, m_key, r_key, g_key, f_key, h_key, esc_key) = self.ctx.input(|i| {
+        let (space, m_key, r_key, g_key, f_key, e_key, h_key, esc_key) = self.ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::Space),
                 i.key_pressed(egui::Key::M),
                 i.key_pressed(egui::Key::R),
                 i.key_pressed(egui::Key::G),
                 i.key_pressed(egui::Key::F),
+                i.key_pressed(egui::Key::E),
                 i.key_pressed(egui::Key::H),
                 i.key_pressed(egui::Key::Escape),
             )
@@ -367,10 +420,17 @@ impl JCamApp {
         if f_key {
             self.mirror_preview = !self.mirror_preview;
         }
+        if e_key {
+            self.studio_open = !self.studio_open;
+        }
         if h_key {
             self.clean_hud = !self.clean_hud;
-        } else if esc_key && self.clean_hud {
-            self.clean_hud = false;
+        } else if esc_key {
+            if self.clean_hud {
+                self.clean_hud = false;
+            } else if self.studio_open {
+                self.studio_open = false;
+            }
         }
     }
 
@@ -461,8 +521,8 @@ impl JCamApp {
         }
     }
 
-    fn open_captures_dir(&mut self) {
-        if let Err(err) = fs::create_dir_all(&self.output_dir) {
+    fn open_dir(&mut self, dir: &Path) {
+        if let Err(err) = fs::create_dir_all(dir) {
             self.toast = Some(Toast::error(format!("Cannot create folder: {err}")));
             return;
         }
@@ -475,9 +535,15 @@ impl JCamApp {
             "xdg-open"
         };
 
-        if let Err(err) = Command::new(opener).arg(&self.output_dir).spawn() {
+        if let Err(err) = Command::new(opener).arg(dir).spawn() {
             self.toast = Some(Toast::error(format!("Could not open folder: {err}")));
         }
+    }
+
+    fn active_effects_count(&self) -> usize {
+        usize::from(!self.color_params.is_neutral())
+            + usize::from(self.overlay_layer.is_active())
+            + self.pipeline.len()
     }
 }
 
@@ -522,13 +588,15 @@ impl eframe::App for JCamApp {
                 self.delete_selected_photo();
             }
             if actions.open_folder {
-                self.open_captures_dir();
+                let dir = self.output_dir.clone();
+                self.open_dir(&dir);
             }
             return;
         }
 
         let resolution = self.latest_frame.as_ref().map(|f| (f.width(), f.height()));
         let recording_elapsed = self.recording_started_at.map(|t| t.elapsed());
+        let fx_count = self.active_effects_count();
 
         if !self.clean_hud {
             let top_actions = top_bar::show(
@@ -539,7 +607,7 @@ impl eframe::App for JCamApp {
                     resolution,
                     measured_fps: self.measured_fps,
                     recording_elapsed,
-                    effects_count: self.pipeline.len(),
+                    effects_count: fx_count,
                 },
             );
             if let Some(idx) = top_actions.switch_device {
@@ -559,6 +627,7 @@ impl eframe::App for JCamApp {
                     aspect_ratio: self.aspect_ratio,
                     mirror_preview: self.mirror_preview,
                     guide: self.guide,
+                    studio_active: self.studio_open || fx_count > 0,
                     last_thumb: latest_thumb,
                     capture_count: self.gallery_items.len(),
                 },
@@ -580,11 +649,126 @@ impl eframe::App for JCamApp {
             if deck_actions.cycle_guide {
                 self.guide = self.guide.next();
             }
+            if deck_actions.toggle_studio {
+                self.studio_open = !self.studio_open;
+            }
             if deck_actions.enter_clean_hud {
                 self.clean_hud = true;
             }
             if deck_actions.open_gallery {
                 self.open_gallery();
+            }
+
+            if self.studio_open {
+                let before_params = self.color_params.clone();
+                let studio_actions = studio::show(
+                    ui,
+                    &mut StudioState {
+                        tab: &mut self.studio_tab,
+                        color_presets: &self.color_presets,
+                        active_color_name: &self.active_color_name,
+                        active_custom_path: self.active_custom_path.as_ref(),
+                        color_params: &mut self.color_params,
+                        filter_name_draft: &mut self.filter_name_draft,
+                        overlay_config: self.overlay_layer.config_mut(),
+                        overlay_assets: &self.overlay_assets,
+                        overlay_name_draft: &mut self.overlay_name_draft,
+                    },
+                );
+
+                if self.color_params != before_params {
+                    self.active_color_name = "Custom".to_owned();
+                    self.active_custom_path = None;
+                }
+                if studio_actions.close {
+                    self.studio_open = false;
+                }
+                if let Some(idx) = studio_actions.select_color_preset
+                    && let Some(preset) = self.color_presets.get(idx).cloned()
+                {
+                    self.color_params = preset.params;
+                    self.active_color_name = preset.name;
+                    self.active_custom_path = preset.path;
+                }
+                if studio_actions.reset_color {
+                    self.color_params = ColorParams::default();
+                    self.active_color_name = "None".to_owned();
+                    self.active_custom_path = None;
+                }
+                if studio_actions.save_color_preset {
+                    let name = self.filter_name_draft.trim().to_owned();
+                    match save_color_preset(&self.filters_dir, &name, &self.color_params) {
+                        Ok(path) => {
+                            self.reload_color_presets();
+                            self.active_color_name = name;
+                            self.active_custom_path = Some(path.clone());
+                            self.filter_name_draft.clear();
+                            self.toast = Some(Toast::info(format!(
+                                "Saved filter {}",
+                                file_name_display(&path)
+                            )));
+                        }
+                        Err(err) => {
+                            self.toast = Some(Toast::error(format!("Save filter failed: {err}")));
+                        }
+                    }
+                }
+                if let Some(path) = studio_actions.delete_color_preset {
+                    match delete_color_preset(&path) {
+                        Ok(()) => {
+                            self.reload_color_presets();
+                            self.color_params = ColorParams::default();
+                            self.active_color_name = "None".to_owned();
+                            self.active_custom_path = None;
+                            self.toast = Some(Toast::info("Deleted custom filter"));
+                        }
+                        Err(err) => {
+                            self.toast = Some(Toast::error(format!("Delete failed: {err}")));
+                        }
+                    }
+                }
+                if let Some(source) = studio_actions.select_overlay_source
+                    && let Err(err) = self.overlay_layer.set_source(source)
+                {
+                    self.toast = Some(Toast::error(format!("Overlay error: {err}")));
+                }
+                if let Some(path) = studio_actions.load_overlay_asset {
+                    match load_overlay_preset(&path)
+                        .and_then(|cfg| self.overlay_layer.set_config(cfg))
+                    {
+                        Ok(()) => {}
+                        Err(err) => {
+                            self.toast = Some(Toast::error(format!("Overlay load failed: {err}")));
+                        }
+                    }
+                }
+                if studio_actions.save_overlay_preset {
+                    let name = self.overlay_name_draft.trim().to_owned();
+                    match save_overlay_preset(
+                        &self.overlays_dir,
+                        &name,
+                        self.overlay_layer.config(),
+                    ) {
+                        Ok(path) => {
+                            self.reload_overlay_assets();
+                            self.overlay_name_draft.clear();
+                            self.toast = Some(Toast::info(format!(
+                                "Saved overlay {}",
+                                file_name_display(&path)
+                            )));
+                        }
+                        Err(err) => {
+                            self.toast = Some(Toast::error(format!("Save overlay failed: {err}")));
+                        }
+                    }
+                }
+                if studio_actions.rescan_overlays {
+                    self.reload_overlay_assets();
+                }
+                if studio_actions.open_overlays_dir {
+                    let dir = self.overlays_dir.clone();
+                    self.open_dir(&dir);
+                }
             }
         }
 

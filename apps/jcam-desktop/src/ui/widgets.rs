@@ -461,6 +461,40 @@ pub fn clean_hud_icon_button(ui: &mut Ui) -> Response {
     )
 }
 
+/// Interlocking circles optical filter/studio icon button.
+pub fn studio_icon_button(ui: &mut Ui, active: bool) -> Response {
+    icon_button(
+        ui,
+        36.0,
+        active,
+        "Filter & Overlay Studio (E)",
+        |painter, rect, fg| {
+            let c = rect.center();
+            let s = Stroke::new(1.3, fg);
+            painter.circle_stroke(Pos2::new(c.x - 3.4, c.y + 1.8), 4.6, s);
+            painter.circle_stroke(Pos2::new(c.x + 3.4, c.y + 1.8), 4.6, s);
+            painter.circle_stroke(Pos2::new(c.x, c.y - 3.4), 4.6, s);
+        },
+    )
+}
+
+/// Minimal close `x` icon button.
+pub fn close_icon_button(ui: &mut Ui) -> Response {
+    icon_button(ui, 26.0, false, "Close", |painter, rect, fg| {
+        let c = rect.center();
+        let d = 4.5;
+        let s = Stroke::new(1.5, fg);
+        painter.line_segment(
+            [Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)],
+            s,
+        );
+        painter.line_segment(
+            [Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)],
+            s,
+        );
+    })
+}
+
 /// Compact optical aspect-ratio selector chip (cycles FULL / 4:3 / 1:1 / 3:4 / 9:16 / 21:9 / 16:9).
 pub fn aspect_ratio_button(ui: &mut Ui, ratio: AspectRatio, locked: bool) -> Response {
     let sense = if locked {

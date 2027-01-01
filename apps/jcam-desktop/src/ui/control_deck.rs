@@ -14,6 +14,7 @@ pub struct ControlDeckState<'a> {
     pub aspect_ratio: AspectRatio,
     pub mirror_preview: bool,
     pub guide: GuideOverlay,
+    pub studio_active: bool,
     pub last_thumb: Option<&'a egui::TextureHandle>,
     pub capture_count: usize,
 }
@@ -25,6 +26,7 @@ pub struct ControlDeckActions {
     pub cycle_aspect_ratio: bool,
     pub toggle_mirror: bool,
     pub cycle_guide: bool,
+    pub toggle_studio: bool,
     pub enter_clean_hud: bool,
     pub open_gallery: bool,
 }
@@ -112,6 +114,9 @@ pub fn show(ui: &mut egui::Ui, state: &ControlDeckState<'_>) -> ControlDeckActio
                         && !state.is_recording
                     {
                         actions.cycle_aspect_ratio = true;
+                    }
+                    if widgets::studio_icon_button(ui, state.studio_active).clicked() {
+                        actions.toggle_studio = true;
                     }
                 },
             );

@@ -1,5 +1,6 @@
 pub mod control_deck;
 pub mod gallery;
+pub mod studio;
 pub mod theme;
 pub mod top_bar;
 pub mod viewfinder;
@@ -139,6 +140,7 @@ mod tests {
                         aspect_ratio: jcam_core::AspectRatio::Full,
                         mirror_preview: false,
                         guide: GuideOverlay::RuleOfThirds,
+                        studio_active: false,
                         last_thumb: None,
                         capture_count: 0,
                     },
@@ -219,5 +221,78 @@ mod tests {
         }
 
         assert!(stage_rect.height() >= 700.0);
+    }
+
+    #[test]
+    fn studio_drawer_preserves_viewfinder_bounds() {
+        use eframe::egui;
+
+        let ctx = egui::Context::default();
+        theme::apply_cinema_theme(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1120.0, 740.0));
+        let presets = jcam_effects::builtin_color_presets();
+        let mut tab = studio::StudioTab::Filter;
+        let mut params = jcam_effects::ColorParams::default();
+        let mut filter_name = String::new();
+        let mut overlay_cfg = jcam_effects::OverlayConfig::default();
+        let mut overlay_name = String::new();
+
+        let mut vf_rect = egui::Rect::NOTHING;
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                top_bar::show(
+                    ui,
+                    &top_bar::TopBarState {
+                        devices: &[],
+                        selected_device: None,
+                        resolution: Some((1920, 1080)),
+                        measured_fps: 30.0,
+                        recording_elapsed: None,
+                        effects_count: 1,
+                    },
+                );
+                control_deck::show(
+                    ui,
+                    &control_deck::ControlDeckState {
+                        mode: CaptureMode::Photo,
+                        is_recording: false,
+                        has_frame: true,
+                        aspect_ratio: jcam_core::AspectRatio::Full,
+                        mirror_preview: false,
+                        guide: GuideOverlay::Off,
+                        studio_active: true,
+                        last_thumb: None,
+                        capture_count: 0,
+                    },
+                );
+                studio::show(
+                    ui,
+                    &mut studio::StudioState {
+                        tab: &mut tab,
+                        color_presets: &presets,
+                        active_color_name: "None",
+                        active_custom_path: None,
+                        color_params: &mut params,
+                        filter_name_draft: &mut filter_name,
+                        overlay_config: &mut overlay_cfg,
+                        overlay_assets: &[],
+                        overlay_name_draft: &mut overlay_name,
+                    },
+                );
+                vf_rect = ui.available_rect_before_wrap();
+            });
+            output.textures_delta.clear();
+        }
+
+        let expected_w = 1120.0 - studio::STUDIO_PANEL_WIDTH;
+        assert!(
+            (vf_rect.width() - expected_w).abs() <= 8.0,
+            "expected viewfinder width ~{expected_w}, got {}",
+            vf_rect.width()
+        );
     }
 }

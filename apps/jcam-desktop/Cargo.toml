@@ -9,6 +9,7 @@ publish = false
 eframe.workspace = true
 jcam-capture.workspace = true
 jcam-core.workspace = true
+jcam-effects.workspace = true
 jcam-media.workspace = true
 
 [lints]
