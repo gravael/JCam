@@ -5,6 +5,7 @@ import type {
   CameraOpenDto,
   ColorParams,
   ColorPresetDto,
+  LensPresetDto,
   OverlayAssetDto,
   OverlayState,
   PhotoDto,
@@ -19,6 +20,11 @@ export const api = {
   setColorParams: (params: ColorParams) => invoke<void>("set_color_params", { params }),
   setOverlayState: (overlay: OverlayState) => invoke<void>("set_overlay_state", { overlay }),
   takePhoto: () => invoke<PhotoDto>("take_photo"),
+  saveRenderedPhoto: (pngBytes: number[]) => invoke<PhotoDto>("save_rendered_photo", { pngBytes }),
+  saveLensPreset: (name: string, script: string) =>
+    invoke<LensPresetDto[]>("save_lens_preset_cmd", { name, script }),
+  deleteLensPreset: (fileName: string) =>
+    invoke<LensPresetDto[]>("delete_lens_preset_cmd", { fileName }),
   startRecording: () => invoke<string>("start_recording"),
   stopRecording: () => invoke<RecordStopDto>("stop_recording"),
   saveFilterPreset: (name: string, params: ColorParams) =>
@@ -33,6 +39,6 @@ export const api = {
   listGalleryPhotos: () => invoke<PhotoDto[]>("list_gallery_photos"),
   deleteGalleryPhoto: (fileName: string) =>
     invoke<PhotoDto[]>("delete_gallery_photo", { fileName }),
-  openFolder: (kind: "captures" | "overlays" | "filters") =>
+  openFolder: (kind: "captures" | "overlays" | "filters" | "lenses") =>
     invoke<void>("open_folder", { kind }),
 };

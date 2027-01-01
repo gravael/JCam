@@ -89,6 +89,12 @@ export interface OverlayAssetDto {
   isPresetJson: boolean;
 }
 
+export interface LensPresetDto {
+  name: string;
+  script: string;
+  fileName: string;
+}
+
 export interface PhotoDto {
   fileName: string;
   url: string;
@@ -103,6 +109,7 @@ export interface BootstrapDto {
   aspectRatio: AspectRatioLabel;
   colorPresets: ColorPresetDto[];
   overlayAssets: OverlayAssetDto[];
+  lensPresets: LensPresetDto[];
   photos: PhotoDto[];
   isRecording: boolean;
 }

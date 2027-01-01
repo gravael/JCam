@@ -2,6 +2,7 @@
 captures/
 apps/jcam-tauri/node_modules/
 apps/jcam-tauri/dist/
+apps/jcam-tauri/public/mediapipe/
 *.mp4
 *.png
 *.jpg
