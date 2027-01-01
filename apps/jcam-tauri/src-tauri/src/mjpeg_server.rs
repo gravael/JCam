@@ -229,9 +229,9 @@ fn serve_mjpeg_stream(
     }
 }
 
-fn packet_to_jpeg(packet: &PacketSnapshot) -> Option<Vec<u8>> {
+fn packet_to_jpeg(packet: &PacketSnapshot) -> Option<Arc<[u8]>> {
     if let Some(mjpeg) = packet.mjpeg.as_ref() {
-        return Some(mjpeg.clone());
+        return Some(Arc::clone(mjpeg));
     }
     let frame = packet.decode_rgba().ok()?;
     let mut out = Vec::new();
@@ -247,7 +247,7 @@ fn packet_to_jpeg(packet: &PacketSnapshot) -> Option<Vec<u8>> {
         image::ExtendedColorType::Rgb8,
     )
     .ok()?;
-    Some(out)
+    Some(Arc::from(out))
 }
 
 fn serve_static_image(stream: &mut TcpStream, dir: &Path, encoded_name: &str, close: bool) {

@@ -3,10 +3,10 @@ mod mjpeg_server;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
 
-use jcam_capture::{CameraDevice, RawCaptureStream, list_devices};
+use jcam_capture::{CameraDevice, PacketSnapshot, RawCaptureStream, list_devices};
 use jcam_core::AspectRatio;
 use jcam_effects::{
     BuiltinOverlay, ColorParams, ColorPreset, OverlayConfig, OverlayFit, OverlayLayer,
@@ -95,8 +95,7 @@ struct SharedCapturePipeline {
     aspect_ratio: AspectRatio,
     color_params: ColorParams,
     overlay_layer: OverlayLayer,
-    recorder: Option<VideoRecorder>,
-    recording_started_at: Option<Instant>,
+    record_tx: Option<mpsc::SyncSender<PacketSnapshot>>,
     frame_seed: u32,
 }
 
@@ -106,11 +105,14 @@ impl Default for SharedCapturePipeline {
             aspect_ratio: AspectRatio::Full,
             color_params: ColorParams::default(),
             overlay_layer: OverlayLayer::default(),
-            recorder: None,
-            recording_started_at: None,
+            record_tx: None,
             frame_seed: 0,
         }
     }
+}
+
+struct ActiveRecording {
+    worker: JoinHandle<Result<RecordStopDto, String>>,
 }
 
 struct BackendState {
@@ -122,6 +124,7 @@ struct BackendState {
     selected_device: Option<usize>,
     stream: Option<RawCaptureStream>,
     pipeline: Arc<Mutex<SharedCapturePipeline>>,
+    recording: Option<ActiveRecording>,
 }
 
 impl BackendState {
@@ -142,6 +145,7 @@ impl BackendState {
             selected_device: None,
             stream: None,
             pipeline: Arc::new(Mutex::new(SharedCapturePipeline::default())),
+            recording: None,
         };
         let _ = state.scan_and_open_first();
         Ok(state)
@@ -173,28 +177,11 @@ impl BackendState {
 
         let pipeline_ref = Arc::clone(&self.pipeline);
         let stream = RawCaptureStream::start(device.index, move |packet| {
-            // Decode & bake effects on the capture worker ONLY while recording is active.
-            let Ok(mut pipe) = pipeline_ref.lock() else {
-                return;
-            };
-            if pipe.recorder.is_none() {
-                return;
-            }
-            let Ok(frame) = packet.decode_rgba() else {
-                return;
-            };
-            pipe.frame_seed = pipe.frame_seed.wrapping_add(1);
-            let seed = pipe.frame_seed;
-            let ratio = pipe.aspect_ratio;
-            let color = pipe.color_params.clone();
-            let mut processed = frame.crop_aspect(ratio);
-            color.apply_with_seed(&mut processed, seed);
-            pipe.overlay_layer.composite(&mut processed);
-            if let Some(rec) = pipe.recorder.as_mut()
-                && rec.write_frame(&processed).is_err()
+            // Non-blocking enqueue to dedicated recorder thread so capture never stalls live preview.
+            if let Ok(pipe) = pipeline_ref.lock()
+                && let Some(tx) = pipe.record_tx.as_ref()
             {
-                pipe.recorder = None;
-                pipe.recording_started_at = None;
+                let _ = tx.try_send(packet.clone());
             }
         })
         .map_err(|e| e.to_string())?;
@@ -213,19 +200,14 @@ impl BackendState {
     }
 
     fn stop_recording_inner(&mut self) -> Option<Result<RecordStopDto, String>> {
-        let mut pipe = self.pipeline.lock().ok()?;
-        pipe.recording_started_at = None;
-        let recorder = pipe.recorder.take()?;
-        let frame_count = recorder.frame_count();
-        Some(
-            recorder
-                .finish()
-                .map(|path| RecordStopDto {
-                    file_name: file_name_only(&path),
-                    frame_count,
-                })
-                .map_err(|e| e.to_string()),
-        )
+        if let Ok(mut pipe) = self.pipeline.lock() {
+            pipe.record_tx = None;
+        }
+        let active = self.recording.take()?;
+        match active.worker.join() {
+            Ok(res) => Some(res),
+            Err(_) => Some(Err("recorder thread panicked".to_owned())),
+        }
     }
 
     fn color_preset_dtos(&self) -> Vec<ColorPresetDto> {
@@ -303,7 +285,7 @@ fn get_bootstrap(state: State<'_, ManagedBackend>) -> Result<BootstrapDto, Strin
         color_presets: backend.color_preset_dtos(),
         overlay_assets: backend.overlay_asset_dtos(),
         photos: backend.photo_dtos(),
-        is_recording: pipe.recorder.is_some(),
+        is_recording: backend.recording.is_some(),
     })
 }
 
@@ -339,7 +321,7 @@ fn set_aspect_ratio(state: State<'_, ManagedBackend>, ratio: String) -> Result<S
         .pipeline
         .lock()
         .map_err(|_| "pipeline lock poisoned".to_owned())?;
-    if pipe.recorder.is_some() {
+    if backend.recording.is_some() {
         return Err("cannot change aspect ratio while recording".to_owned());
     }
     pipe.aspect_ratio = parsed;
@@ -416,10 +398,13 @@ fn take_photo(state: State<'_, ManagedBackend>) -> Result<PhotoDto, String> {
 
 #[tauri::command]
 fn start_recording(state: State<'_, ManagedBackend>) -> Result<String, String> {
-    let backend = state
+    let mut backend = state
         .0
         .lock()
         .map_err(|_| "state lock poisoned".to_owned())?;
+    if backend.recording.is_some() {
+        return Err("already recording".to_owned());
+    }
     let stream = backend
         .stream
         .as_ref()
@@ -431,16 +416,58 @@ fn start_recording(state: State<'_, ManagedBackend>) -> Result<String, String> {
         .pipeline
         .lock()
         .map_err(|_| "pipeline lock poisoned".to_owned())?;
-    if pipe.recorder.is_some() {
-        return Err("already recording".to_owned());
-    }
     let (out_w, out_h) = pipe.aspect_ratio.crop_dimensions(src_w, src_h);
     let path = capture_path(&backend.captures_dir, "video", "mp4");
-    let recorder =
-        VideoRecorder::start(path.clone(), out_w, out_h, fps).map_err(|e| e.to_string())?;
-    pipe.recorder = Some(recorder);
-    pipe.recording_started_at = Some(Instant::now());
-    Ok(file_name_only(&path))
+    let file_name = file_name_only(&path);
+    let mut recorder = VideoRecorder::start(path, out_w, out_h, fps).map_err(|e| e.to_string())?;
+
+    let (tx, rx) = mpsc::sync_channel::<PacketSnapshot>(2);
+    pipe.record_tx = Some(tx);
+    drop(pipe);
+
+    let pipeline_ref = Arc::clone(&backend.pipeline);
+    let worker = thread::Builder::new()
+        .name("jcam-recorder".to_owned())
+        .spawn(move || {
+            let mut local_overlay = OverlayLayer::default();
+            for packet in rx {
+                let Ok(frame) = packet.decode_rgba() else {
+                    continue;
+                };
+                let (ratio, color, overlay_cfg, seed) = {
+                    let Ok(mut pipe) = pipeline_ref.lock() else {
+                        break;
+                    };
+                    pipe.frame_seed = pipe.frame_seed.wrapping_add(1);
+                    (
+                        pipe.aspect_ratio,
+                        pipe.color_params.clone(),
+                        pipe.overlay_layer.config().clone(),
+                        pipe.frame_seed,
+                    )
+                };
+                let _ = local_overlay.set_config(overlay_cfg);
+                let mut processed = frame.crop_aspect(ratio);
+                color.apply_with_seed(&mut processed, seed);
+                local_overlay.composite(&mut processed);
+                if let Err(err) = recorder.write_frame(&processed) {
+                    return Err(err.to_string());
+                }
+            }
+
+            let frame_count = recorder.frame_count();
+            recorder
+                .finish()
+                .map(|saved| RecordStopDto {
+                    file_name: file_name_only(&saved),
+                    frame_count,
+                })
+                .map_err(|e| e.to_string())
+        })
+        .map_err(|e| e.to_string())?;
+
+    backend.recording = Some(ActiveRecording { worker });
+    Ok(file_name)
 }
 
 #[tauri::command]

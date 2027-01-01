@@ -17,7 +17,7 @@ pub struct PacketSnapshot {
     pub seq: u64,
     pub width: u32,
     pub height: u32,
-    pub mjpeg: Option<Vec<u8>>,
+    pub mjpeg: Option<Arc<[u8]>>,
     raw: Buffer,
 }
 
@@ -95,7 +95,7 @@ impl RawCaptureStream {
                             seq = seq.wrapping_add(1);
                             let r = buffer.resolution();
                             let mjpeg = if buffer.source_frame_format() == FrameFormat::MJPEG {
-                                Some(buffer.buffer().to_vec())
+                                Some(Arc::<[u8]>::from(buffer.buffer()))
                             } else {
                                 None
                             };
