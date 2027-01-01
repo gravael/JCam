@@ -58,15 +58,15 @@ pub fn show(ui: &mut Ui, state: &mut StudioState<'_>) -> StudioActions {
         .frame(panel_frame)
         .show_separator_line(false)
         .show(ui, |ui| {
-            // Header tabs: FILTER | OVERLAY + close icon
+            // Header tabs: Filter icon | Overlay icon + close icon
             ui.horizontal(|ui| {
-                tab_button(ui, "FILTER", *state.tab == StudioTab::Filter, || {
+                if widgets::filter_tab_icon(ui, *state.tab == StudioTab::Filter).clicked() {
                     *state.tab = StudioTab::Filter;
-                });
-                ui.add_space(6.0);
-                tab_button(ui, "OVERLAY", *state.tab == StudioTab::Overlay, || {
+                }
+                ui.add_space(4.0);
+                if widgets::overlay_tab_icon(ui, *state.tab == StudioTab::Overlay).clicked() {
                     *state.tab = StudioTab::Overlay;
-                });
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if widgets::close_icon_button(ui).clicked() {
@@ -131,24 +131,44 @@ fn show_filter_tab(ui: &mut Ui, state: &mut StudioState<'_>, actions: &mut Studi
     });
     ui.add_space(6.0);
 
-    grade_slider(ui, "Exposure", &mut state.color_params.exposure, -1.0..=1.0);
-    grade_slider(ui, "Contrast", &mut state.color_params.contrast, -0.7..=1.0);
+    grade_slider(
+        ui,
+        "Exposure",
+        &mut state.color_params.exposure,
+        -1.0..=1.0,
+        0.0,
+    );
+    grade_slider(
+        ui,
+        "Contrast",
+        &mut state.color_params.contrast,
+        -0.7..=1.0,
+        0.0,
+    );
     grade_slider(
         ui,
         "Saturation",
         &mut state.color_params.saturation,
         -1.0..=1.0,
+        0.0,
     );
     grade_slider(
         ui,
         "Warmth",
         &mut state.color_params.temperature,
         -1.0..=1.0,
+        0.0,
     );
-    grade_slider(ui, "Tint", &mut state.color_params.tint, -1.0..=1.0);
-    grade_slider(ui, "Fade", &mut state.color_params.fade, 0.0..=1.0);
-    grade_slider(ui, "Vignette", &mut state.color_params.vignette, 0.0..=1.0);
-    grade_slider(ui, "Grain", &mut state.color_params.grain, 0.0..=1.0);
+    grade_slider(ui, "Tint", &mut state.color_params.tint, -1.0..=1.0, 0.0);
+    grade_slider(ui, "Fade", &mut state.color_params.fade, 0.0..=1.0, 0.0);
+    grade_slider(
+        ui,
+        "Vignette",
+        &mut state.color_params.vignette,
+        0.0..=1.0,
+        0.0,
+    );
+    grade_slider(ui, "Grain", &mut state.color_params.grain, 0.0..=1.0, 0.0);
 
     ui.add_space(14.0);
     draw_divider(ui);
@@ -259,7 +279,13 @@ fn show_overlay_tab(ui: &mut Ui, state: &mut StudioState<'_>, actions: &mut Stud
 
         section_header(ui, "TRANSFORM");
         ui.add_space(6.0);
-        grade_slider(ui, "Opacity", &mut state.overlay_config.opacity, 0.0..=1.0);
+        grade_slider(
+            ui,
+            "Opacity",
+            &mut state.overlay_config.opacity,
+            0.0..=1.0,
+            1.0,
+        );
 
         if matches!(state.overlay_config.source, OverlaySource::Png(_)) {
             ui.add_space(4.0);
@@ -289,9 +315,27 @@ fn show_overlay_tab(ui: &mut Ui, state: &mut StudioState<'_>, actions: &mut Stud
 
             if state.overlay_config.fit == OverlayFit::Sticker {
                 ui.add_space(6.0);
-                grade_slider(ui, "Scale", &mut state.overlay_config.scale, 0.12..=1.4);
-                grade_slider(ui, "Pos X", &mut state.overlay_config.offset_x, -1.0..=1.0);
-                grade_slider(ui, "Pos Y", &mut state.overlay_config.offset_y, -1.0..=1.0);
+                grade_slider(
+                    ui,
+                    "Scale",
+                    &mut state.overlay_config.scale,
+                    0.12..=1.4,
+                    0.38,
+                );
+                grade_slider(
+                    ui,
+                    "Pos X",
+                    &mut state.overlay_config.offset_x,
+                    -1.0..=1.0,
+                    0.0,
+                );
+                grade_slider(
+                    ui,
+                    "Pos Y",
+                    &mut state.overlay_config.offset_y,
+                    -1.0..=1.0,
+                    0.0,
+                );
             }
         }
 
@@ -309,43 +353,6 @@ fn show_overlay_tab(ui: &mut Ui, state: &mut StudioState<'_>, actions: &mut Stud
                 actions.save_overlay_preset = true;
             }
         });
-    }
-}
-
-fn tab_button(ui: &mut Ui, label: &str, active: bool, on_click: impl FnOnce()) {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(66.0, 22.0), Sense::click());
-    if ui.is_rect_visible(rect) {
-        let color = if active {
-            theme::ACCENT_AMBER
-        } else if resp.hovered() {
-            theme::TEXT_PRIMARY
-        } else {
-            theme::TEXT_MUTED
-        };
-        let painter = ui.painter();
-        painter.text(
-            Pos2::new(rect.center().x, rect.center().y - 1.5),
-            egui::Align2::CENTER_CENTER,
-            label,
-            FontId::proportional(11.0),
-            color,
-        );
-        if active {
-            let y = rect.bottom() - 1.0;
-            painter.line_segment(
-                [
-                    Pos2::new(rect.center().x - 14.0, y),
-                    Pos2::new(rect.center().x + 14.0, y),
-                ],
-                Stroke::new(1.5, theme::ACCENT_AMBER),
-            );
-        }
-    }
-    if resp
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
-    {
-        on_click();
     }
 }
 
@@ -406,23 +413,42 @@ fn preset_tile(ui: &mut Ui, label: &str, width: f32, selected: bool) -> egui::Re
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn grade_slider(ui: &mut Ui, label: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>) {
+fn grade_slider(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    default_val: f32,
+) {
+    let is_modified = (*value - default_val).abs() > 1e-3;
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new(label)
                 .font(FontId::proportional(11.5))
-                .color(theme::TEXT_MUTED),
+                .color(if is_modified {
+                    theme::TEXT_PRIMARY
+                } else {
+                    theme::TEXT_MUTED
+                }),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let text = if *range.start() < 0.0 {
+                format!("{value:+.2}")
+            } else {
+                format!("{:.0}%", *value * 100.0)
+            };
             ui.label(
-                egui::RichText::new(format!("{value:+.2}"))
+                egui::RichText::new(text)
                     .font(FontId::monospace(10.5))
-                    .color(theme::TEXT_DIM),
+                    .color(if is_modified {
+                        theme::ACCENT_AMBER
+                    } else {
+                        theme::TEXT_DIM
+                    }),
             );
         });
     });
-    ui.spacing_mut().slider_width = ui.available_width();
-    ui.add(egui::Slider::new(value, range).show_value(false));
+    widgets::precision_slider(ui, value, range, default_val);
     ui.add_space(4.0);
 }
 

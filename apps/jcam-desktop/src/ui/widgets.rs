@@ -495,6 +495,187 @@ pub fn close_icon_button(ui: &mut Ui) -> Response {
     })
 }
 
+/// Icon tab for Filter Studio (interlocking optical rings + active amber underline).
+pub fn filter_tab_icon(ui: &mut Ui, active: bool) -> Response {
+    studio_tab_icon(ui, active, "Filters", |painter, c, fg| {
+        let s = Stroke::new(1.3, fg);
+        painter.circle_stroke(Pos2::new(c.x - 3.2, c.y + 1.6), 4.2, s);
+        painter.circle_stroke(Pos2::new(c.x + 3.2, c.y + 1.6), 4.2, s);
+        painter.circle_stroke(Pos2::new(c.x, c.y - 3.0), 4.2, s);
+    })
+}
+
+/// Icon tab for Overlay Studio (stacked optical layers + active amber underline).
+pub fn overlay_tab_icon(ui: &mut Ui, active: bool) -> Response {
+    studio_tab_icon(ui, active, "Overlays", |painter, c, fg| {
+        let s = Stroke::new(1.3, fg);
+        // Top diamond layer
+        painter.add(egui::Shape::closed_line(
+            vec![
+                Pos2::new(c.x, c.y - 6.5),
+                Pos2::new(c.x + 7.5, c.y - 2.2),
+                Pos2::new(c.x, c.y + 2.0),
+                Pos2::new(c.x - 7.5, c.y - 2.2),
+            ],
+            s,
+        ));
+        // Bottom stacked chevron
+        painter.add(egui::Shape::line(
+            vec![
+                Pos2::new(c.x - 7.5, c.y + 2.2),
+                Pos2::new(c.x, c.y + 6.4),
+                Pos2::new(c.x + 7.5, c.y + 2.2),
+            ],
+            s,
+        ));
+    })
+}
+
+fn studio_tab_icon(
+    ui: &mut Ui,
+    active: bool,
+    tooltip: &str,
+    draw: impl FnOnce(&egui::Painter, Pos2, Color32),
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(40.0, 28.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if resp.hovered() && !active {
+            painter.rect_filled(rect, CornerRadius::same(6), theme::CONTROL_HOVER);
+        }
+        let fg = if active {
+            theme::ACCENT_AMBER
+        } else if resp.hovered() {
+            theme::TEXT_PRIMARY
+        } else {
+            theme::TEXT_MUTED
+        };
+        draw(
+            painter,
+            Pos2::new(rect.center().x, rect.center().y - 1.5),
+            fg,
+        );
+
+        if active {
+            let y = rect.bottom() - 1.0;
+            painter.line_segment(
+                [
+                    Pos2::new(rect.center().x - 10.0, y),
+                    Pos2::new(rect.center().x + 10.0, y),
+                ],
+                Stroke::new(1.6, theme::ACCENT_AMBER),
+            );
+        }
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
+}
+
+/// Tactile precision slider inspired by Lightroom / DaVinci Resolve:
+/// thin recessed track, center-zero fill for bipolar ranges, double-click resets to `default_val`.
+pub fn precision_slider(
+    ui: &mut Ui,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    default_val: f32,
+) -> Response {
+    let min = *range.start();
+    let max = *range.end();
+    let span = (max - min).max(1e-6);
+
+    let width = ui.available_width();
+    let (rect, mut response) =
+        ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::click_and_drag());
+
+    let pad_x = 6.0;
+    let track_left = rect.left() + pad_x;
+    let track_right = (rect.right() - pad_x).max(track_left + 1.0);
+    let track_w = track_right - track_left;
+
+    if response.double_clicked() {
+        *value = default_val;
+        response.mark_changed();
+    } else if (response.dragged() || response.clicked())
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        let t = ((pos.x - track_left) / track_w).clamp(0.0, 1.0);
+        let next = min + t * span;
+        // Subtle magnetic snap around zero on bipolar sliders.
+        let snapped = if min < 0.0 && max > 0.0 && next.abs() < span * 0.015 {
+            0.0
+        } else {
+            next
+        };
+        if (*value - snapped).abs() > 1e-5 {
+            *value = snapped;
+            response.mark_changed();
+        }
+    }
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let cy = rect.center().y;
+        let t = ((*value - min) / span).clamp(0.0, 1.0);
+        let thumb_x = track_left + t * track_w;
+
+        // Recessed track
+        let track_rect = Rect::from_min_max(
+            Pos2::new(track_left, cy - 1.25),
+            Pos2::new(track_right, cy + 1.25),
+        );
+        painter.rect_filled(
+            track_rect,
+            CornerRadius::same(2),
+            Color32::from_rgb(34, 38, 46),
+        );
+
+        // Center zero notch for bipolar ranges
+        let origin_x = if min < 0.0 && max > 0.0 {
+            let zero_t = (0.0 - min) / span;
+            let zx = track_left + zero_t * track_w;
+            painter.line_segment(
+                [Pos2::new(zx, cy - 4.0), Pos2::new(zx, cy + 4.0)],
+                Stroke::new(1.0, theme::TEXT_DIM),
+            );
+            zx
+        } else {
+            track_left
+        };
+
+        // Active fill bar
+        let fill_min = origin_x.min(thumb_x);
+        let fill_max = origin_x.max(thumb_x);
+        if (fill_max - fill_min) > 0.5 {
+            let fill_rect =
+                Rect::from_min_max(Pos2::new(fill_min, cy - 1.5), Pos2::new(fill_max, cy + 1.5));
+            painter.rect_filled(fill_rect, CornerRadius::same(2), theme::ACCENT_AMBER);
+        }
+
+        // Machined circular thumb
+        let active = response.dragged() || response.hovered();
+        let thumb_r = if response.dragged() {
+            5.8
+        } else if active {
+            5.4
+        } else {
+            4.5
+        };
+        let thumb_fill = if active {
+            Color32::WHITE
+        } else {
+            theme::SHUTTER_RING
+        };
+        painter.circle_filled(Pos2::new(thumb_x, cy), thumb_r, thumb_fill);
+        painter.circle_stroke(
+            Pos2::new(thumb_x, cy),
+            thumb_r,
+            Stroke::new(1.0, theme::VIEWPORT_VOID),
+        );
+    }
+
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// Compact optical aspect-ratio selector chip (cycles FULL / 4:3 / 1:1 / 3:4 / 9:16 / 21:9 / 16:9).
 pub fn aspect_ratio_button(ui: &mut Ui, ratio: AspectRatio, locked: bool) -> Response {
     let sense = if locked {
