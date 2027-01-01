@@ -1,0 +1,17 @@
+[package]
+name = "jcam-capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+jcam-core.workspace = true
+nokhwa.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+v4l.workspace = true
+
+[lints]
+workspace = true

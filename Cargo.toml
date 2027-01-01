@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/*",
+    "apps/*",
+]
+default-members = ["apps/jcam-desktop"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+eframe = "0.38"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+nokhwa = { version = "0.10", features = ["input-native"] }
+thiserror = "2"
+v4l = "0.14"
+
+# Internal workspace crates
+jcam-core = { path = "crates/jcam-core" }
+jcam-capture = { path = "crates/jcam-capture" }
+jcam-media = { path = "crates/jcam-media" }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

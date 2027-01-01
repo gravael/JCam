@@ -1,0 +1,15 @@
+[package]
+name = "jcam-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+eframe.workspace = true
+jcam-capture.workspace = true
+jcam-core.workspace = true
+jcam-media.workspace = true
+
+[lints]
+workspace = true
