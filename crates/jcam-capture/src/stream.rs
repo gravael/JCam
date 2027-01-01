@@ -13,6 +13,7 @@ use crate::CaptureError;
 struct FrameSlot {
     seq: u64,
     frame: Option<Frame>,
+    spare: Option<Vec<u8>>,
     error: Option<String>,
 }
 
@@ -63,12 +64,18 @@ impl CaptureStream {
                 let fps = camera.camera_format().frame_rate().max(1);
                 let _ = init_tx.send(Ok(fps));
 
+                let mut work_buf = Vec::new();
                 while !worker_stop.load(Ordering::Relaxed) {
-                    match capture_once(&mut camera) {
+                    match capture_once(&mut camera, &mut work_buf) {
                         Ok(frame) => {
                             if let Ok(mut guard) = worker_slot.lock() {
                                 guard.seq = guard.seq.wrapping_add(1);
-                                guard.frame = Some(frame);
+                                // Reclaim either an unconsumed frame buffer or a UI-recycled spare.
+                                if let Some(prev) = guard.frame.replace(frame) {
+                                    work_buf = prev.into_rgba();
+                                } else if let Some(spare) = guard.spare.take() {
+                                    work_buf = spare;
+                                }
                                 guard.error = None;
                             }
                             on_frame();
@@ -117,6 +124,13 @@ impl CaptureStream {
         guard.frame.take()
     }
 
+    /// Returns a consumed frame's buffer to the capture worker to avoid per-frame allocations.
+    pub fn recycle_frame(&self, frame: Frame) {
+        if let Ok(mut guard) = self.slot.lock() {
+            guard.spare = Some(frame.into_rgba());
+        }
+    }
+
     pub fn last_error(&self) -> Option<String> {
         self.slot.lock().ok().and_then(|guard| guard.error.clone())
     }
@@ -135,11 +149,16 @@ impl Drop for CaptureStream {
     }
 }
 
-fn capture_once(camera: &mut Camera) -> Result<Frame, CaptureError> {
+fn capture_once(camera: &mut Camera, work_buf: &mut Vec<u8>) -> Result<Frame, CaptureError> {
     let buffer = camera.frame()?;
-    let decoded = buffer.decode_image::<RgbAFormat>()?;
-    let (width, height) = decoded.dimensions();
-    Ok(Frame::new(width, height, decoded.into_raw())?)
+    let res = buffer.resolution();
+    let needed = (res.width_x as usize)
+        .saturating_mul(res.height_y as usize)
+        .saturating_mul(4);
+    work_buf.resize(needed, 0);
+    buffer.decode_image_to_buffer::<RgbAFormat>(work_buf)?;
+    let rgba = std::mem::take(work_buf);
+    Ok(Frame::new(res.width_x, res.height_y, rgba)?)
 }
 
 /// Disables V4L2 `exposure_dynamic_framerate` directly via ioctl (avoiding nokhwa's full

@@ -354,7 +354,11 @@ impl JCamApp {
                 }
             }
 
-            self.latest_frame = Some(frame);
+            if let Some(prev) = self.latest_frame.replace(frame)
+                && let Some(stream) = self.stream.as_ref()
+            {
+                stream.recycle_frame(prev);
+            }
         } else if let Some(err) = stream.last_error() {
             self.empty_message = format!("Capture error: {err}");
         }

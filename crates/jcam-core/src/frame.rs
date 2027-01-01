@@ -49,6 +49,11 @@ impl Frame {
         &mut self.rgba
     }
 
+    /// Consumes the frame and returns its backing RGBA buffer for reuse.
+    pub fn into_rgba(self) -> Vec<u8> {
+        self.rgba
+    }
+
     /// Returns a center-cropped frame matching `ratio` (zero-copy move if dimensions already match).
     pub fn crop_aspect(self, ratio: AspectRatio) -> Self {
         let (dst_w, dst_h) = ratio.crop_dimensions(self.width, self.height);
